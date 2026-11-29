@@ -1,0 +1,2561 @@
+<!doctype html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>WebXR Hand Locomotion · 1:70</title>
+  <link rel="stylesheet" href="css/style.css">
+  <!-- Sabit sürümlü CDN. Göreli yollar GitHub Pages alt dizinlerinde de çalışır. -->:root {
+  --bg: rgba(14, 18, 28, 0.78);
+  --fg: #e8edf5;
+  --muted: #9aa7bd;
+  --accent: #4da3ff;
+  --border: rgba(255, 255, 255, 0.12);
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  height: 100%;
+  overflow: hidden;
+  background: #cfd8e3;
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  color: var(--fg);
+}
+
+#app { position: fixed; inset: 0; }
+#app canvas { display: block; width: 100%; height: 100%; touch-action: none; }
+
+#ui {
+  position: fixed;
+  top: 12px;
+  left: 12px;
+  max-width: min(460px, calc(100vw - 24px));
+  padding: 12px 14px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 12px;import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  GestureEngine,
+  XR_CONFIG,
+  DESKTOP_CONFIG,
+  pinchRatios,
+  handSize,
+  resolveGesture,
+  fromMediaPipe,
+  fromWebXRJoints,
+} from '../js/gestures.js';
+
+/** Verilen normalize oranlarda sentetik el üretir. Belirtilmeyen parmaklar açık (1.5). */
+function makeHand(r = {}, scale = 1) {
+  const size = 0.09 * scale;
+  const ratios = { index: 1.5, middle: 1.5, ring: 1.5, pinky: 1.5, ...r };
+  const thumb = { x: 0.03 * scale, y: 0.05 * scale, z: 0 };
+  const tip = (k) => ({ x: thumb.x + ratios[k] * size, y: thumb.y, z: thumb.z });
+  return {
+    wrist: { x: 0, y: 0, z: 0 },
+    middleKnuckle: { x: 0, y: size, z: 0 },
+    thumbTip: thumb,
+    indexTip: tip('index'),
+    middleTip: tip('middle'),
+    ringTip: tip('ring'),
+    pinkyTip: tip('pinky'),
+  };
+}
+
+function frames(engine, input, n) {
+  let res;
+  for (let i = 0; i < n; i++) res = engine.update(input);
+  return res;
+}
+
+const none = { left: null, right: null };
+
+test('pinch oranları el büyüklüğüne göre normalize edilir (ölçekten bağımsız)', () => {
+  const a = pinchRatios(makeHand({ index: 0.2, ring: 0.5, pinky: 0.7 }, 1));
+  const b = pinchRatios(makeHand({ index: 0.2, ring: 0.5, pinky: 0.7 }, 1.7));
+  for (const f of ['index', 'ring', 'pinky']) assert.ok(Math.abs(a[f] - b[f]) < 1e-9);
+  assert.ok(Math.abs(a.index - 0.2) < 1e-9);
+  assert.ok(Math.abs(handSize(makeHand({}, 1.7)) - 0.153) < 1e-9);
+});
+
+test('başparmak+işaret pinch -> walk (engageFrames sonrası)', () => {
+  const e = new GestureEngine(XR_CONFIG);
+  const hand = makeHand({ index: 0.1 });
+  assert.equal(e.update({ left: null, right: hand }).gesture, null, 'ilk karede henüz başlamaz');
+  const r = e.update({ left: null, right: hand });
+  assert.equal(r.gesture, 'walk');
+  assert.equal(r.hand, 'right');
+});
+
+test('serçe -> turnRight, yüzük -> turnLeft', () => {
+  const e = new GestureEngine(XR_CONFIG);
+  assert.equal(frames(e, { left: makeHand({ pinky: 0.1 }), right: null }, 3).gesture, 'turnRight');
+  e.reset();
+  assert.equal(frames(e, { left: makeHand({ ring: 0.1 }), right: null }, 3).gesture, 'turnLeft');
+});
+
+test('pinch bırakılınca aynı güncellemede hareket durur', () => {
+  const e = new GestureEngine(XR_CONFIG);
+  assert.equal(frames(e, { left: null, right: makeHand({ index: 0.1 }) }, 3).gesture, 'walk');
+  assert.equal(e.update({ left: null, right: makeHand({ index: 0.6 }) }).gesture, null);
+});
+
+test('hysteresis: eşikler arasında aktif kalır, dışında bırakır; açıkken eşik arasında başlamaz', () => {
+  const e = new GestureEngine(XR_CONFIG);
+  // press 0.25 < 0.30 < release 0.38: açık elden bu aralığa gelmek jesti BAŞLATMAZ
+  assert.equal(frames(e, { left: null, right: makeHand({ index: 0.3 }) }, 10).gesture, null);
+
+  assert.equal(frames(e, { left: null, right: makeHand({ index: 0.1 }) }, 3).gesture, 'walk');
+  // aktifken eşikler arasında kalır
+  assert.equal(e.update({ left: null, right: makeHand({ index: 0.3 }) }).gesture, 'walk');
+  assert.equal(e.update({ left: null, right: makeHand({ index: 0.37 }) }).gesture, 'walk');
+  // release üstü -> biter
+  assert.equal(e.update({ left: null, right: makeHand({ index: 0.4 }) }).gesture, null);
+});
+
+test('tek karelik titreşim (engageFrames) jest başlatmaz', () => {
+  const e = new GestureEngine(XR_CONFIG);
+  e.update({ left: null, right: makeHand({ index: 0.1 }) });
+  e.update({ left: null, right: makeHand({ index: 0.8 }) });
+  assert.equal(e.update({ left: null, right: makeHand({ index: 0.1 }) }).gesture, null);
+});
+
+test('belirsizlik: aynı elde iki parmak birbirine çok yakınsa eylem yok', () => {
+  const e = new GestureEngine(XR_CONFIG);
+  const r = frames(e, { left: makeHand({ ring: 0.2, pinky: 0.21 }), right: null }, 3);
+  assert.equal(r.gesture, null);
+});
+
+test('belirgin biçimde daha kapalı parmak kazanır', () => {
+  const e = new GestureEngine(XR_CONFIG);
+  const r = frames(e, { left: makeHand({ ring: 0.1, pinky: 0.22 }), right: null }, 3);
+  assert.equal(r.gesture, 'turnLeft');
+});
+
+test('aktif jest korunur (switchMargin) ama belirgin fark varsa değişir', () => {
+  const e = new GestureEngine(XR_CONFIG);
+  assert.equal(frames(e, { left: makeHand({ index: 0.2 }), right: null }, 3).gesture, 'walk');
+  // yüzük 0.15: fark 0.05 < 0.08 -> walk korunur
+  assert.equal(frames(e, { left: makeHand({ index: 0.2, ring: 0.15 }), right: null }, 3).gesture, 'walk');
+  // yüzük 0.05: fark 0.15 >= 0.08 -> turnLeft
+  assert.equal(frames(e, { left: makeHand({ index: 0.2, ring: 0.05 }), right: null }, 3).gesture, 'turnLeft');
+});
+
+test('orta parmak pinch engelleyicidir (yanlış ileri yürümeyi önler)', () => {
+  const e = new GestureEngine(XR_CONFIG);
+  const r = frames(e, { left: makeHand({ index: 0.2, middle: 0.1 }), right: null }, 3);
+  assert.equal(r.gesture, null);
+  const r2 = frames(new GestureEngine(XR_CONFIG), { left: makeHand({ index: 0.2, middle: 0.6 }), right: null }, 3);
+  assert.equal(r2.gesture, 'walk');
+});
+
+test('el kaybolunca tüm hareketler durur; diğer el etkilenmez', () => {
+  const e = new GestureEngine(XR_CONFIG);
+  const both = { left: makeHand({ index: 0.2 }), right: makeHand({ index: 0.2 }) };
+  assert.equal(frames(e, both, 3).gesture, 'walk');
+  const r = e.update(none);
+  assert.equal(r.gesture, null);
+  assert.equal(r.anyTracked, false);
+
+  frames(e, both, 3);
+  const r2 = e.update({ left: null, right: both.right });
+  assert.equal(r2.tracked.left, false);
+  assert.equal(r2.tracked.right, true);
+});
+
+test('iki el: farklı jestlerde en kapalı pinch kazanır; tek el yine çalışır', () => {
+  const e = new GestureEngine(XR_CONFIG);
+  const r = frames(e, { left: makeHand({ index: 0.2 }), right: makeHand({ pinky: 0.1 }) }, 3);
+  assert.equal(r.gesture, 'turnRight');
+  assert.equal(r.hand, 'right');
+
+  const e2 = new GestureEngine(XR_CONFIG);
+  assert.equal(frames(e2, { left: makeHand({ index: 0.2 }), right: null }, 3).gesture, 'walk');
+});
+
+test('geçersiz / makul olmayan el verisi yok sayılır', () => {
+  const e = new GestureEngine(XR_CONFIG);
+  assert.equal(frames(e, { left: makeHand({ index: 0.1 }, 6), right: null }, 3).gesture, null, 'dev el');
+  const bad = makeHand({ index: 0.1 });
+  bad.indexTip.x = NaN;
+  assert.equal(frames(e, { left: bad, right: null }, 3).gesture, null, 'NaN eklem');
+});
+
+test('setConfig durumu sıfırlar; masaüstü eşikleri daha geniştir', () => {
+  const e = new GestureEngine(XR_CONFIG);
+  frames(e, { left: makeHand({ index: 0.1 }), right: null }, 3);
+  e.setConfig(DESKTOP_CONFIG);
+  assert.equal(e.result.gesture, null);
+  // 0.28: XR'da (press .25) başlamaz, masaüstünde (press .30) başlar
+  assert.equal(frames(new GestureEngine(XR_CONFIG), { left: makeHand({ index: 0.28 }), right: null }, 3).gesture, null);
+  assert.equal(frames(new GestureEngine(DESKTOP_CONFIG), { left: makeHand({ index: 0.28 }), right: null }, 3).gesture, 'walk');
+});
+
+test('resolveGesture: boş aday listesi -> null', () => {
+  assert.equal(resolveGesture([], null, XR_CONFIG), null);
+});
+
+test('adaptörler: MediaPipe indeksleri ve WebXR eklem adları', () => {
+  const lm = Array.from({ length: 21 }, (_, i) => ({ x: i, y: 0, z: 0 }));
+  const j = fromMediaPipe(lm);
+  assert.equal(j.wrist.x, 0);
+  assert.equal(j.thumbTip.x, 4);
+  assert.equal(j.indexTip.x, 8);
+  assert.equal(j.middleKnuckle.x, 9);
+  assert.equal(j.middleTip.x, 12);
+  assert.equal(j.ringTip.x, 16);
+  assert.equal(j.pinkyTip.x, 20);
+  assert.equal(fromMediaPipe([]), null);
+
+  const mk = (x) => ({ visible: true, position: { x, y: 0, z: 0 } });
+  const joints = {
+    'wrist': mk(0),
+    'middle-finger-phalanx-proximal': mk(1),
+    'thumb-tip': mk(2),
+    'index-finger-tip': mk(3),
+    'middle-finger-tip': mk(4),
+    'ring-finger-tip': mk(5),
+    'pinky-finger-tip': mk(6),
+  };
+  const xr = fromWebXRJoints(joints);
+  assert.equal(xr.pinkyTip.x, 6);
+  joints['index-finger-tip'].visible = false;
+  assert.equal(fromWebXRJoints(joints), null);
+  assert.equal(fromWebXRJoints(null), null);
+});
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { ScaleSystem, Locomotion, headWorldXZ, forwardFromQuaternion } from '../js/locomotion.js';
+
+const near = (a, b, eps = 1e-9) => assert.ok(Math.abs(a - b) < eps, `${a} ≈ ${b} (eps ${eps})`);
+
+const mkRig = () => ({
+  position: { x: 0, y: 0, z: 0 },
+  rotation: { y: 0 },
+  scale: { x: 1, y: 1, z: 1 },
+});
+const HEAD = { x: 0, y: 1.6, z: 0, qx: 0, qy: 0, qz: 0, qw: 1 };
+const quatAxis = (axis, deg) => {
+  const h = (deg * Math.PI) / 360;
+  const s = Math.sin(h);
+  return { qx: axis === 'x' ? s : 0, qy: axis === 'y' ? s : 0, qz: axis === 'z' ? s : 0, qw: Math.cos(h) };
+};
+const INSTANT = { walkAccelTau: 0, turnAccelTau: 0, turnDecelTau: 0, walkSpeed: 1.4, turnSpeedDeg: 90 };
+
+function make(config = INSTANT) {
+  const rig = mkRig();
+  const scaleSystem = new ScaleSystem({ ratio: 70 });
+  const loco = new Locomotion({ rig, scaleSystem, config });
+  return { rig, loco, scaleSystem };
+}
+
+function run(loco, gesture, head, seconds, fps = 60) {
+  const dt = 1 / fps;
+  const n = Math.round(seconds * fps);
+  for (let i = 0; i < n; i++) loco.update(dt, gesture, head);
+}
+
+test('1:70 ölçek hesabı', () => {
+  const s = new ScaleSystem({ ratio: 70, humanHeight: 1.7, eyeHeight: 1.6 });
+  near(s.viewerScale, 1 / 70);
+  near(s.eyeHeightScaled, 1.6 / 70);
+  near(s.eyeHeightScaled, 0.022857, 1e-6);
+  near(s.toScene(1.7), 1.7 / 70);
+  near(s.toReal(s.toScene(5)), 5);
+  assert.equal(s.label(), '1:70');
+  assert.throws(() => new ScaleSystem({ ratio: 0 }));
+});
+
+test('rig ölçeği uniform 1/70 olarak uygulanır', () => {
+  const { rig } = make();
+  near(rig.scale.x, 1 / 70);
+  near(rig.scale.y, 1 / 70);
+  near(rig.scale.z, 1 / 70);
+});
+
+test('ileri yürüme: 1.4 m/s insan hızı -> sahnede 1.4/70 birim/sn', () => {
+  const { rig, loco } = make();
+  run(loco, 'walk', HEAD, 1);
+  near(rig.position.z, -1.4 / 70, 1e-9);
+  near(rig.position.x, 0, 1e-12);
+  near(loco.state.walkSpeedHuman, 1.4, 1e-9);
+});
+
+test('hız kare hızından bağımsız (30 / 60 / 144 fps)', () => {
+  const out = [30, 60, 144].map((fps) => {
+    const { rig, loco } = make();
+    run(loco, 'walk', HEAD, 2, fps);
+    return rig.position.z;
+  });
+  near(out[0], out[1], 1e-9);
+  near(out[1], out[2], 1e-9);
+});
+
+test('yumuşak başlangıç da kare hızından (neredeyse) bağımsız', () => {
+  const dist = (fps) => {
+    const { rig, loco } = make({ ...INSTANT, walkAccelTau: 0.08 });
+    run(loco, 'walk', HEAD, 2, fps);
+    return rig.position.z;
+  };
+  // Hız yükselmesi her fps'de aynı eğriyi izler; konum ayrık integrasyondan dolayı
+  // yalnızca küçük bir farkla (< %1) değişir.
+  const slow = dist(30);
+  const fast = dist(144);
+  assert.ok(Math.abs(slow - fast) / Math.abs(fast) < 0.01, `${slow} vs ${fast}`);
+});
+
+test('pinch bırakılınca yürüyüş anında durur', () => {
+  const { rig, loco } = make({ ...INSTANT, walkAccelTau: 0.08 });
+  run(loco, 'walk', HEAD, 0.5);
+  const z = rig.position.z;
+  assert.ok(loco.walkVel > 0);
+  loco.update(1 / 60, null, HEAD);
+  assert.equal(loco.walkVel, 0);
+  assert.equal(rig.position.z, z);
+});
+
+test('dikey bakış yürüyüşü etkilemez (60° yukarı / aşağı)', () => {
+  for (const deg of [60, -60, 85]) {
+    const { rig, loco } = make();
+    run(loco, 'walk', { ...HEAD, ...quatAxis('x', deg) }, 1);
+    near(rig.position.z, -1.4 / 70, 1e-9);
+    near(rig.position.y, 0, 1e-12);
+  }
+});
+
+test('tam dikey bakışta yürüyüş son yatay yönü kullanır (NaN yok)', () => {
+  const { rig, loco } = make();
+  run(loco, 'walk', HEAD, 0.2);
+  const z0 = rig.position.z;
+  run(loco, 'walk', { ...HEAD, ...quatAxis('x', 90) }, 0.2);
+  assert.ok(Number.isFinite(rig.position.z) && Number.isFinite(rig.position.x));
+  assert.ok(rig.position.z < z0);
+});
+
+test('yürüyüş baş yönüne göre: 90° sola bakınca -X', () => {
+  const { rig, loco } = make();
+  run(loco, 'walk', { ...HEAD, ...quatAxis('y', 90) }, 1);
+  near(rig.position.x, -1.4 / 70, 1e-9);
+  near(rig.position.z, 0, 1e-9);
+});
+
+test('sağa dönüş: rig yaw negatif, 90° sonra yürüyüş +X yönünde', () => {
+  const { rig, loco } = make();
+  run(loco, 'turnRight', HEAD, 1);
+  near(rig.rotation.y, -Math.PI / 2, 1e-9);
+  run(loco, 'walk', HEAD, 1);
+  near(rig.position.x, 1.4 / 70, 1e-9);
+  near(rig.position.z, 0, 1e-9);
+});
+
+test('sola dönüş: rig yaw pozitif', () => {
+  const { rig, loco } = make();
+  run(loco, 'turnLeft', HEAD, 0.5);
+  near(rig.rotation.y, Math.PI / 4, 1e-9);
+});
+
+test('dönüş başın dünya konumunu korur (kafa etrafında döner)', () => {
+  const { rig, loco, scaleSystem } = make();
+  const head = { x: 0.3, y: 1.6, z: -0.2, qx: 0, qy: 0, qz: 0, qw: 1 };
+  rig.position.x = 0.1;
+  rig.position.z = -0.05;
+  const s = scaleSystem.viewerScale;
+  const before = headWorldXZ(rig.position, rig.rotation.y, s, head);
+  run(loco, 'turnRight', head, 1.3);
+  const after = headWorldXZ(rig.position, rig.rotation.y, s, head);
+  near(after.x, before.x, 1e-12);
+  near(after.z, before.z, 1e-12);
+  assert.ok(Math.abs(rig.rotation.y) > 1);
+});
+
+test('dönüş yumuşak başlar ve bırakınca kısa sürede biter', () => {
+  const { loco } = make({ ...INSTANT, turnAccelTau: 0.12, turnDecelTau: 0.04 });
+  loco.update(1 / 60, 'turnRight', HEAD);
+  assert.ok(Math.abs(loco.turnVel) > 0 && Math.abs(loco.turnVel) < (90 * Math.PI) / 180, 'ilk karede tam hıza çıkmaz');
+  run(loco, 'turnRight', HEAD, 1);
+  near(Math.abs(loco.turnVel), (90 * Math.PI) / 180, 1e-3);
+  run(loco, null, HEAD, 0.6);
+  assert.equal(loco.turnVel, 0);
+});
+
+test('çok uzun kare (sekme arka planda) sıçrama yapmaz: dt 0.1 ile sınırlı', () => {
+  const { rig, loco } = make();
+  loco.update(5, 'walk', HEAD);
+  near(rig.position.z, -(1.4 / 70) * 0.1, 1e-9);
+});
+
+test('local referans alanı yedeği göz yüksekliğini ölçekli ekler; local-floor eklemez', () => {
+  const a = make();
+  a.loco.setReferenceSpace('local');
+  near(a.rig.position.y, 1.6 / 70, 1e-12);
+  a.loco.setReferenceSpace('local-floor');
+  near(a.rig.position.y, 0, 1e-12);
+});
+
+test('reset başlangıç pozuna döner; setStart gerçek metreyi sahne birimine çevirir', () => {
+  const { rig, loco } = make();
+  loco.setStart({ x: 0, z: 10, yawDeg: 0 });
+  near(rig.position.z, 10 / 70, 1e-12);
+  run(loco, 'walk', HEAD, 1);
+  run(loco, 'turnLeft', HEAD, 1);
+  loco.reset();
+  near(rig.position.z, 10 / 70, 1e-12);
+  near(rig.position.x, 0, 1e-12);
+  near(rig.rotation.y, 0, 1e-12);
+});
+
+test('hareket sınırı: başlangıçtan limitReal metreden fazla uzaklaşılmaz', () => {
+  const { rig, loco, scaleSystem } = make({ ...INSTANT, walkSpeed: 50, limitReal: 3 });
+  run(loco, 'walk', HEAD, 5);
+  const d = Math.hypot(rig.position.x, rig.position.z);
+  near(d, scaleSystem.toScene(3), 1e-9);
+});
+
+test('forwardFromQuaternion: birim kuaterniyon -Z; +90° Y -> -X', () => {
+  const f = forwardFromQuaternion({ x: 0, y: 0, z: 0, w: 1 });
+  near(f.x, 0);
+  near(f.z, -1);
+  const q = quatAxis('y', 90);
+  const g = forwardFromQuaternion({ x: q.qx, y: q.qy, z: q.qz, w: q.qw });
+  near(g.x, -1, 1e-12);
+  near(g.z, 0, 1e-12);
+});
+
+  backdrop-filter: blur(8px);
+}
+
+#ui h1 { margin: 0 0 10px; font-size: 15px; font-weight: 600; }
+
+.buttons { display: flex; flex-wrap: wrap; gap: 8px; }
+
+button {
+  font: inherit;
+  font-size: 13px;
+  color: var(--fg);
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 7px 12px;
+  cursor: pointer;
+}
+button:hover:not(:disabled) { background: rgba(255, 255, 255, 0.16); }
+button:disabled { opacity: 0.45; cursor: not-allowed; }
+button.primary { background: var(--accent); border-color: transparent; color: #04121f; font-weight: 600; }
+button.primary:hover:not(:disabled) { background: #7bbcff; }
+
+#message { margin: 10px 0 0; font-size: 12.5px; min-height: 1em; color: var(--muted); }
+#message.error { color: #ff8a80; }
+#message.warn { color: #ffd180; }
+#message.ok { color: #9be7a6; }
+
+.hint { margin: 8px 0 0; font-size: 11.5px; line-height: 1.5; color: var(--muted); }
+
+#debug {
+  position: fixed;
+  top: 12px;
+  right: 12px;
+  width: 250px;
+  padding: 10px 12px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  font-size: 12px;
+  backdrop-filter: blur(8px);
+}
+#debug h2 { margin: 0 0 6px; font-size: 12px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); }
+#debug table { width: 100%; border-collapse: collapse; }
+#debug th { text-align: left; font-weight: 500; color: var(--muted); padding: 2px 6px 2px 0; white-space: nowrap; vertical-align: top; }
+#debug td { text-align: right; font-variant-numeric: tabular-nums; word-break: break-word; }
+
+#cam-preview {
+  position: fixed;
+  left: 12px;
+  bottom: 12px;
+  width: 280px;
+  border-radius: 12px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  background: #000;
+}
+#cam-preview .mirror { position: relative; transform: scaleX(-1); line-height: 0; }
+#cam-preview video, #cam-preview canvas { width: 100%; height: auto; display: block; }
+#cam-preview canvas { position: absolute; inset: 0; }
+
+dialog {
+  max-width: 420px;
+  color: var(--fg);
+  background: #141a28;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 18px 20px;
+}
+dialog::backdrop { background: rgba(0, 0, 0, 0.5); }
+dialog h2 { margin: 0 0 8px; font-size: 16px; }
+dialog p { margin: 0 0 14px; font-size: 13.5px; line-height: 1.5; color: var(--muted); }
+dialog menu { display: flex; justify-content: flex-end; gap: 8px; margin: 0; padding: 0; }
+
+@media (max-width: 720px) {
+  #debug { top: auto; bottom: 12px; right: 12px; width: 220px; }
+  #cam-preview { width: 180px; }
+}
+
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",// desktop-hands.js — masaüstü webcam + MediaPipe Hand Landmarker.
+// MediaPipe yalnızca "Start Camera" ile ve gerektiğinde (lazy) yüklenir; Quest'te hiç indirilmez.
+
+import { fromMediaPipe } from './gestures.js';
+
+const MP_VERSION = '0.10.14';
+const MP_BUNDLE = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${MP_VERSION}/vision_bundle.mjs`;
+const MP_WASM = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${MP_VERSION}/wasm`;
+const MP_MODEL =
+  'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
+
+const CONNECTIONS = [
+  [0, 1], [1, 2], [2, 3], [3, 4],
+  [0, 5], [5, 6], [6, 7], [7, 8],
+  [5, 9], [9, 10], [10, 11], [11, 12],
+  [9, 13], [13, 14], [14, 15], [15, 16],
+  [13, 17], [17, 18], [18, 19], [19, 20],
+  [0, 17],
+];
+const TIP = { thumb: 4, index: 8, middle: 12, ring: 16, pinky: 20 };
+
+const STALE_MS = 300; // bu süreden uzun süre yeni sonuç gelmezse eller kayıp sayılır
+
+function friendlyError(err) {
+  const name = err && err.name;
+  if (name === 'NotAllowedError' || name === 'SecurityError') {
+    return new Error('Kamera izni reddedildi. Tarayıcı adres çubuğundan kamera iznini verip tekrar deneyin.');
+  }
+  if (name === 'NotFoundError' || name === 'OverconstrainedError') {
+    return new Error('Kamera bulunamadı. Bir webcam bağlı olduğundan emin olun.');
+  }
+  if (name === 'NotReadableError') {
+    return new Error('Kamera başka bir uygulama tarafından kullanılıyor olabilir.');
+  }
+  return err instanceof Error ? err : new Error(String(err));
+}
+
+export class DesktopHandTracker {
+  /** @param {{video: HTMLVideoElement, overlay: HTMLCanvasElement}} els */
+  constructor({ video, overlay }) {
+    this.video = video;
+    this.overlay = overlay;
+    this.status = 'off'; // 'off' | 'loading' | 'running' | 'error'
+    this.stream = null;
+    this.landmarker = null;
+    this.hands = { left: null, right: null };
+    this.overlayData = [];
+    this.highlight = null;
+    this.lastVideoTime = -1;
+    this.lastResultAt = 0;
+    this._token = 0;
+  }
+
+  get running() {
+    return this.status === 'running';
+  }
+
+  async start() {
+    if (this.status === 'loading' || this.status === 'running') return;
+    this.status = 'loading';
+    const token = ++this._token;
+
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      this.status = 'error';
+      throw new Error('Bu tarayıcı kamera erişimini desteklemiyor (HTTPS veya localhost gerekir).');
+    }
+
+    try {
+      this.stream = await navigator.mediaDevices.getUserMedia({
+        video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: 'user' },
+        audio: false,
+      });
+      if (token !== this._token) return this._abort();
+
+      this.video.srcObject = this.stream;
+      await this.video.play();
+      if (token !== this._token) return this._abort();
+      this.overlay.width = this.video.videoWidth || 640;
+      this.overlay.height = this.video.videoHeight || 480;
+
+      const mod = await import(/* @vite-ignore */ MP_BUNDLE);
+      if (token !== this._token) return this._abort();
+      const vision = await mod.FilesetResolver.forVisionTasks(MP_WASM);
+      const make = (delegate) =>
+        mod.HandLandmarker.createFromOptions(vision, {
+          baseOptions: { modelAssetPath: MP_MODEL, delegate },
+          runningMode: 'VIDEO',
+          numHands: 2,
+          minHandDetectionConfidence: 0.5,
+          minHandPresenceConfidence: 0.5,
+          minTrackingConfidence: 0.5,
+        });
+      let lm;
+      try {
+        lm = await make('GPU');
+      } catch (gpuErr) {
+        console.warn('MediaPipe GPU delegesi başarısız, CPU deneniyor:', gpuErr);
+        lm = await make('CPU');
+      }
+      if (token !== this._token) {
+        lm.close();
+        return this._abort();
+      }
+      this.landmarker = lm;
+      this.lastVideoTime = -1;
+      this.lastResultAt = performance.now();
+      this.status = 'running';
+    } catch (err) {
+      this._cleanup();
+      this.status = 'error';
+      throw friendlyError(err);
+    }
+  }
+
+  _abort() {
+    this._cleanup();
+    this.status = 'off';
+  }
+
+  stop() {
+    this._token++;
+    this._cleanup();
+    this.status = 'off';
+  }
+
+  _cleanup() {
+    if (this.stream) for (const t of this.stream.getTracks()) t.stop();
+    this.stream = null;
+    this.video.srcObject = null;
+    if (this.landmarker) {
+      try { this.landmarker.close(); } catch (_) { /* yoksay */ }
+    }
+    this.landmarker = null;
+    this.hands = { left: null, right: null };
+    this.overlayData = [];
+    this.clearOverlay();
+  }
+
+  clearOverlay() {
+    const ctx = this.overlay.getContext('2d');
+    ctx.clearRect(0, 0, this.overlay.width, this.overlay.height);
+  }
+
+  /** Pinch durumu (renk geri bildirimi için) — jest motoru sonucundaki `pinched`. */
+  setHighlight(pinched) {
+    this.highlight = pinched;
+  }
+
+  /** Her animasyon karesinde çağrılır; yalnızca yeni video karesi varsa algılama yapar. */
+  update() {
+    if (this.status !== 'running' || !this.landmarker || this.video.readyState < 2) return;
+    const now = performance.now();
+    if (this.video.currentTime !== this.lastVideoTime) {
+      this.lastVideoTime = this.video.currentTime;
+      let res;
+      try {
+        res = this.landmarker.detectForVideo(this.video, now);
+      } catch (err) {
+        console.warn('detectForVideo hatası:', err);
+        return;
+      }
+      this._convert(res);
+      this.lastResultAt = now;
+    }
+    this._draw();
+  }
+
+  _convert(res) {
+    const hands = { left: null, right: null };
+    const overlay = [];
+    const n = res && res.landmarks ? res.landmarks.length : 0;
+    const handed = (res && (res.handedness || res.handednesses)) || [];
+    for (let i = 0; i < n; i++) {
+      const label = handed[i] && handed[i][0] ? handed[i][0].categoryName : null;
+      // MediaPipe, görüntünün aynalı (selfie) olduğunu varsayar. Webcam akışı ham (aynasız)
+      // geldiği için etiket gerçek elin tersidir -> değiş tokuş.
+      let key = label === 'Left' ? 'right' : 'left';
+      if (hands[key]) key = key === 'left' ? 'right' : 'left';
+      if (hands[key]) continue;
+      const world = (res.worldLandmarks && res.worldLandmarks[i]) || res.landmarks[i];
+      hands[key] = fromMediaPipe(world);
+      overlay.push({ key, landmarks: res.landmarks[i] });
+    }
+    this.hands = hands;
+    this.overlayData = overlay;
+  }
+
+  /** Jest motoru girdisi. Sonuçlar bayatladıysa eller kayıp sayılır. */
+  getHands() {
+    if (this.status !== 'running' || performance.now() - this.lastResultAt > STALE_MS * 10) {
+      return { left: null, right: null };
+    }
+    return this.hands;
+  }
+
+  _draw() {
+    const ctx = this.overlay.getContext('2d');
+    const W = this.overlay.width;
+    const H = this.overlay.height;
+    ctx.clearRect(0, 0, W, H);
+    for (const h of this.overlayData) {
+      ctx.strokeStyle = 'rgba(255,255,255,0.8)';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      for (const [a, b] of CONNECTIONS) {
+        ctx.moveTo(h.landmarks[a].x * W, h.landmarks[a].y * H);
+        ctx.lineTo(h.landmarks[b].x * W, h.landmarks[b].y * H);
+      }
+      ctx.stroke();
+      ctx.fillStyle = '#4da3ff';
+      for (const p of h.landmarks) {
+        ctx.beginPath();
+        ctx.arc(p.x * W, p.y * H, 3, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      const pinched = this.highlight && this.highlight[h.key];
+      if (pinched) {
+        ctx.fillStyle = '#38e07b';
+        for (const f of ['index', 'ring', 'pinky']) {
+          if (!pinched[f]) continue;
+          for (const idx of [TIP[f], TIP.thumb]) {
+            ctx.beginPath();
+            ctx.arc(h.landmarks[idx].x * W, h.landmarks[idx].y * H, 7, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
+      }
+    }
+  }
+}
+
+// gestures.js — ortak jest motoru.
+// DOM veya THREE'ye bağımlı DEĞİLDİR; yalnızca {x,y,z} noktalarıyla çalışır.
+// Hem WebXR (Quest 3) hem de MediaPipe (masaüstü webcam) verisi aynı motora girer.
+//
+// Jest eşlemesi:
+//   başparmak + işaret  -> 'walk'      (ileri)
+//   başparmak + serçe   -> 'turnRight' (sağa dön)
+//   başparmak + yüzük   -> 'turnLeft'  (sola dön)
+//   (başparmak + orta   -> engelleyici; hiçbir eylem yok, yanlış tetiklemeyi önler)
+
+export const GESTURES = Object.freeze({
+  WALK: 'walk',
+  TURN_RIGHT: 'turnRight',
+  TURN_LEFT: 'turnLeft',
+});
+
+export const FINGERS = Object.freeze(['index', 'middle', 'ring', 'pinky']);
+
+export const FINGER_TO_GESTURE = Object.freeze({
+  index: GESTURES.WALK,
+  middle: null, // engelleyici parmak
+  ring: GESTURES.TURN_LEFT,
+  pinky: GESTURES.TURN_RIGHT,
+});
+
+export const HAND_KEYS = Object.freeze(['left', 'right']);
+
+/**
+ * Eşikler "el büyüklüğüne" oranlıdır (bilek -> orta parmak eklemi mesafesi).
+ * ratio = |başparmak ucu - parmak ucu| / elBüyüklüğü
+ *  - pressRatio   : altına inince pinch BAŞLAR
+ *  - releaseRatio : üstüne çıkınca pinch BİTER (hysteresis: press < release)
+ */
+export const XR_CONFIG = Object.freeze({
+  pressRatio: 0.25,
+  releaseRatio: 0.38,
+  engageFrames: 2, // pinch'in başlaması için ardışık kare sayısı (titreşim filtresi)
+  switchMargin: 0.08, // aktif jestten başkasına geçmek için gereken oran farkı
+  ambiguityEps: 0.03, // aynı elde iki aday bu kadar yakınsa belirsiz -> eylem yok
+  minHandSize: 0.04, // metre; makul olmayan el ölçülerini yok say
+  maxHandSize: 0.2,
+});
+
+// Webcam + MediaPipe daha gürültülü olduğundan eşikler biraz daha geniş.
+export const DESKTOP_CONFIG = Object.freeze({
+  ...XR_CONFIG,
+  pressRatio: 0.3,
+  releaseRatio: 0.45,
+});
+
+/* ------------------------------------------------------------------ */
+/* Geometri                                                            */
+/* ------------------------------------------------------------------ */
+
+export function dist(a, b) {
+  return Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
+}
+
+const JOINT_KEYS = ['wrist', 'middleKnuckle', 'thumbTip', 'indexTip', 'middleTip', 'ringTip', 'pinkyTip'];
+
+export function isValidHand(j) {
+  if (!j) return false;
+  for (const k of JOINT_KEYS) {
+    const p = j[k];
+    if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y) || !Number.isFinite(p.z)) return false;
+  }
+  return true;
+}
+
+/** El büyüklüğü: bilek ile orta parmak eklemi (MCP) arasındaki mesafe. */
+export function handSize(j) {
+  return dist(j.wrist, j.middleKnuckle);
+}
+
+/** Her parmak için normalize pinch oranı. */
+export function pinchRatios(j, size = handSize(j)) {
+  return {
+    index: dist(j.thumbTip, j.indexTip) / size,
+    middle: dist(j.thumbTip, j.middleTip) / size,
+    ring: dist(j.thumbTip, j.ringTip) / size,
+    pinky: dist(j.thumbTip, j.pinkyTip) / size,
+  };
+}
+
+/* ------------------------------------------------------------------ */
+/* Veri adaptörleri                                                    */
+/* ------------------------------------------------------------------ */
+
+// MediaPipe Hand Landmarker indeksleri
+const MP_INDEX = {
+  wrist: 0,
+  thumbTip: 4,
+  middleKnuckle: 9,
+  indexTip: 8,
+  middleTip: 12,
+  ringTip: 16,
+  pinkyTip: 20,
+};
+
+/** MediaPipe worldLandmarks (metre cinsinden, elin merkezine göre) -> ortak biçim. */
+export function fromMediaPipe(landmarks) {
+  if (!landmarks || landmarks.length < 21) return null;
+  const out = {};
+  for (const key in MP_INDEX) out[key] = landmarks[MP_INDEX[key]];
+  return out;
+}
+
+// WebXR Hand Input eklem adları
+export const XR_JOINT_NAMES = Object.freeze({
+  wrist: 'wrist',
+  middleKnuckle: 'middle-finger-phalanx-proximal', // MCP eklemi
+  thumbTip: 'thumb-tip',
+  indexTip: 'index-finger-tip',
+  middleTip: 'middle-finger-tip',
+  ringTip: 'ring-finger-tip',
+  pinkyTip: 'pinky-finger-tip',
+});
+
+/**
+ * WebXR eklemleri (three.js `hand.joints` nesnesi: { 'wrist': Object3D, ... }) -> ortak biçim.
+ * Herhangi bir eklem yoksa / görünmezse null döner (el takip edilmiyor sayılır).
+ */
+export function fromWebXRJoints(joints) {
+  if (!joints) return null;
+  const out = {};
+  for (const key in XR_JOINT_NAMES) {
+    const joint = joints[XR_JOINT_NAMES[key]];
+    if (!joint || joint.visible === false || !joint.position) return null;
+    out[key] = joint.position;
+  }
+  return out;
+}
+
+/* ------------------------------------------------------------------ */
+/* Öncelik / çakışma çözümü                                            */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Aktif pinch adayları arasından TEK bir kazanan seçer.
+ * Öncelik sırası:
+ *  1) Zaten aktif olan jest korunur (fark < switchMargin ise başka jeste geçilmez).
+ *  2) Aksi halde en küçük normalize mesafe (en kapalı pinch) kazanır.
+ *  3) Aynı elde iki aday birbirine ambiguityEps'ten yakınsa belirsizdir -> eylem yok.
+ *  4) Kazanan "orta parmak" ise (engelleyici) -> eylem yok.
+ */
+export function resolveGesture(candidates, current, config) {
+  if (!candidates.length) return null;
+  const sorted = candidates.slice().sort((a, b) => a.ratio - b.ratio);
+  let best = sorted[0];
+
+  const cur = current
+    ? candidates.find((c) => c.hand === current.hand && c.finger === current.finger)
+    : undefined;
+
+  if (cur && best !== cur && cur.ratio - best.ratio < config.switchMargin) best = cur;
+
+  if (best !== cur) {
+    const rival = sorted.find(
+      (c) => c !== best && c.hand === best.hand && c.ratio - best.ratio < config.ambiguityEps,
+    );
+    if (rival) return null;
+  }
+
+  if (best.gesture === null) return null;
+  return best;
+}
+
+/* ------------------------------------------------------------------ */
+/* Motor                                                               */
+/* ------------------------------------------------------------------ */
+
+function newHandState() {
+  return {
+    tracked: false,
+    size: 0,
+    ratios: { index: NaN, middle: NaN, ring: NaN, pinky: NaN },
+    pinched: { index: false, middle: false, ring: false, pinky: false },
+    counts: { index: 0, middle: 0, ring: 0, pinky: 0 },
+  };
+}
+
+function clearHandState(st) {
+  st.tracked = false;
+  st.size = 0;
+  for (const f of FINGERS) {
+    st.ratios[f] = NaN;
+    st.pinched[f] = false;
+    st.counts[f] = 0;
+  }
+}
+
+export class GestureEngine {
+  constructor(config = XR_CONFIG) {
+    this.config = { ...config };
+    this.reset();
+  }
+
+  setConfig(config) {
+    this.config = { ...config };
+    this.reset();
+  }
+
+  reset() {
+    this.hands = { left: newHandState(), right: newHandState() };
+    this.current = null;
+    this.result = {
+      gesture: null,
+      hand: null,
+      finger: null,
+      anyTracked: false,
+      tracked: { left: false, right: false },
+      ratios: { left: null, right: null },
+      pinched: {
+        left: { ...this.hands.left.pinched },
+        right: { ...this.hands.right.pinched },
+      },
+    };
+  }
+
+  /**
+   * @param {{left: object|null, right: object|null}} input  ortak biçimde eklemler
+   * @returns sonuç: { gesture, hand, finger, anyTracked, tracked, ratios, pinched }
+   * Bir el yoksa / geçersizse o elin tüm pinch durumu anında sıfırlanır
+   * (el kameradan çıkınca hareket durur).
+   */
+  update(input) {
+    const cfg = this.config;
+    const candidates = [];
+
+    for (const key of HAND_KEYS) {
+      const st = this.hands[key];
+      const joints = input ? input[key] : null;
+
+      if (!isValidHand(joints)) {
+        clearHandState(st);
+        continue;
+      }
+      const size = handSize(joints);
+      if (!(size >= cfg.minHandSize && size <= cfg.maxHandSize)) {
+        clearHandState(st);
+        continue;
+      }
+
+      st.tracked = true;
+      st.size = size;
+      st.ratios = pinchRatios(joints, size);
+
+      for (const f of FINGERS) {
+        const v = st.ratios[f];
+        if (st.pinched[f]) {
+          if (v > cfg.releaseRatio) {
+            st.pinched[f] = false;
+            st.counts[f] = 0;
+          }
+        } else if (v < cfg.pressRatio) {
+          st.counts[f] += 1;
+          if (st.counts[f] >= cfg.engageFrames) st.pinched[f] = true;
+        } else {
+          st.counts[f] = 0;
+        }
+        if (st.pinched[f]) {
+          candidates.push({ hand: key, finger: f, gesture: FINGER_TO_GESTURE[f], ratio: v });
+        }
+      }
+    }
+
+    const winner = resolveGesture(candidates, this.current, cfg);
+    this.current = winner ? { hand: winner.hand, finger: winner.finger } : null;
+
+    const L = this.hands.left;
+    const R = this.hands.right;
+    this.result = {
+      gesture: winner ? winner.gesture : null,
+      hand: winner ? winner.hand : null,
+      finger: winner ? winner.finger : null,
+      anyTracked: L.tracked || R.tracked,
+      tracked: { left: L.tracked, right: R.tracked },
+      ratios: { left: L.tracked ? L.ratios : null, right: R.tracked ? R.ratios : null },
+      pinched: { left: { ...L.pinched }, right: { ...R.pinched } },
+    };
+    return this.result;
+  }
+}
+
+// hand-tracking.js — Quest 3 native WebXR Hand Tracking.
+// three.js'in renderer.xr.getHand() nesnelerinden eklem verisini okur, ortak jest motoruna
+// uygun biçime çevirir ve elleri küçük bir InstancedMesh (25 küre / el) ile gösterir.
+
+import * as THREE from 'three';
+import { fromWebXRJoints } from './gestures.js';
+
+export const XR_HAND_JOINTS = [
+  'wrist',
+  'thumb-metacarpal', 'thumb-phalanx-proximal', 'thumb-phalanx-distal', 'thumb-tip',
+  'index-finger-metacarpal', 'index-finger-phalanx-proximal', 'index-finger-phalanx-intermediate',
+  'index-finger-phalanx-distal', 'index-finger-tip',
+  'middle-finger-metacarpal', 'middle-finger-phalanx-proximal', 'middle-finger-phalanx-intermediate',
+  'middle-finger-phalanx-distal', 'middle-finger-tip',
+  'ring-finger-metacarpal', 'ring-finger-phalanx-proximal', 'ring-finger-phalanx-intermediate',
+  'ring-finger-phalanx-distal', 'ring-finger-tip',
+  'pinky-finger-metacarpal', 'pinky-finger-phalanx-proximal', 'pinky-finger-phalanx-intermediate',
+  'pinky-finger-phalanx-distal', 'pinky-finger-tip',
+];
+
+// Parmak ucu -> eklem indeksi (pinch geri bildirimi için renklendirilir)
+const TIP_INDEX = {
+  thumb: XR_HAND_JOINTS.indexOf('thumb-tip'),
+  index: XR_HAND_JOINTS.indexOf('index-finger-tip'),
+  middle: XR_HAND_JOINTS.indexOf('middle-finger-tip'),
+  ring: XR_HAND_JOINTS.indexOf('ring-finger-tip'),
+  pinky: XR_HAND_JOINTS.indexOf('pinky-finger-tip'),
+};
+
+const COLOR_BASE = new THREE.Color(0xcfd8ff);
+const COLOR_ACTIVE = new THREE.Color(0x38e07b);
+const COLOR_BLOCK = new THREE.Color(0xffb347);
+
+const _m = new THREE.Matrix4();
+const _q = new THREE.Quaternion();
+const _s = new THREE.Vector3();
+const _zero = new THREE.Matrix4().makeScale(0, 0, 0);
+
+class HandVisual {
+  constructor() {
+    this.geometry = new THREE.IcosahedronGeometry(1, 0);
+    this.material = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.55, metalness: 0 });
+    this.mesh = new THREE.InstancedMesh(this.geometry, this.material, XR_HAND_JOINTS.length);
+    this.mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    this.mesh.frustumCulled = false;
+    this.mesh.visible = false;
+    for (let i = 0; i < XR_HAND_JOINTS.length; i++) {
+      this.mesh.setMatrixAt(i, _zero);
+      this.mesh.setColorAt(i, COLOR_BASE);
+    }
+    this.colorKey = '';
+  }
+
+  update(joints, pinched) {
+    for (let i = 0; i < XR_HAND_JOINTS.length; i++) {
+      const joint = joints[XR_HAND_JOINTS[i]];
+      if (joint && joint.visible) {
+        const r = joint.jointRadius || joint.radius || 0.008; // r160: jointRadius, eski sürümler: radius
+        _m.compose(joint.position, _q.identity(), _s.set(r, r, r));
+        this.mesh.setMatrixAt(i, _m);
+      } else {
+        this.mesh.setMatrixAt(i, _zero);
+      }
+    }
+    this.mesh.instanceMatrix.needsUpdate = true;
+
+    // Renkler yalnızca durum değişince güncellenir.
+    const key = pinched ? `${+pinched.index}${+pinched.middle}${+pinched.ring}${+pinched.pinky}` : '0000';
+    if (key !== this.colorKey) {
+      this.colorKey = key;
+      for (let i = 0; i < XR_HAND_JOINTS.length; i++) this.mesh.setColorAt(i, COLOR_BASE);
+      if (pinched) {
+        let any = false;
+        for (const f of ['index', 'ring', 'pinky']) {
+          if (pinched[f]) {
+            this.mesh.setColorAt(TIP_INDEX[f], COLOR_ACTIVE);
+            any = true;
+          }
+        }
+        if (pinched.middle) this.mesh.setColorAt(TIP_INDEX.middle, COLOR_BLOCK);
+        if (any || pinched.middle) this.mesh.setColorAt(TIP_INDEX.thumb, pinched.middle && !any ? COLOR_BLOCK : COLOR_ACTIVE);
+      }
+      if (this.mesh.instanceColor) this.mesh.instanceColor.needsUpdate = true;
+    }
+  }
+
+  dispose() {
+    this.geometry.dispose();
+    this.material.dispose();
+    this.mesh.dispose();
+  }
+}
+
+export class XRHandTracker {
+  /**
+   * @param {THREE.WebGLRenderer} renderer
+   * @param {THREE.Object3D} parent  eller bu gruba eklenir (rig) -> rig ölçeği ellere de uygulanır
+   */
+  constructor(renderer, parent) {
+    this.renderer = renderer;
+    this.parent = parent;
+    this.hands = [0, 1].map((i) => this._create(i));
+  }
+
+  _create(index) {
+    const group = this.renderer.xr.getHand(index);
+    const visual = new HandVisual();
+    group.add(visual.mesh);
+    const entry = { index, group, visual, handedness: null, connected: false, listeners: {} };
+
+    entry.listeners.connected = (e) => {
+      entry.connected = !!(e.data && e.data.hand);
+      entry.handedness = e.data && e.data.handedness ? e.data.handedness : null;
+    };
+    entry.listeners.disconnected = () => {
+      entry.connected = false;
+      entry.handedness = null;
+      visual.mesh.visible = false;
+    };
+    group.addEventListener('connected', entry.listeners.connected);
+    group.addEventListener('disconnected', entry.listeners.disconnected);
+
+    this.parent.add(group);
+    return entry;
+  }
+
+  _keyFor(entry) {
+    if (entry.handedness === 'left' || entry.handedness === 'right') return entry.handedness;
+    return entry.index === 0 ? 'left' : 'right'; // handedness bilinmiyorsa indekse göre
+  }
+
+  /** Bağlı (hand) giriş kaynağı sayısı. */
+  get connectedCount() {
+    return this.hands.filter((h) => h.connected).length;
+  }
+
+  /** Jest motoru girdisi: { left, right } (takip edilmeyen el null). */
+  sample() {
+    const out = { left: null, right: null };
+    for (const h of this.hands) {
+      if (!h.connected) continue;
+      const joints = fromWebXRJoints(h.group.joints);
+      if (!joints) continue;
+      const key = this._keyFor(h);
+      if (!out[key]) out[key] = joints;
+    }
+    return out;
+  }
+
+  /** Elleri çizer ve aktif pinch parmak uçlarını renklendirir. */
+  updateVisuals(result) {
+    for (const h of this.hands) {
+      const key = this._keyFor(h);
+      const tracked = h.connected && result.tracked[key];
+      h.visual.mesh.visible = !!tracked;
+      if (tracked) h.visual.update(h.group.joints, result.pinched[key]);
+    }
+  }
+
+  dispose() {
+    for (const h of this.hands) {
+      h.group.removeEventListener('connected', h.listeners.connected);
+      h.group.removeEventListener('disconnected', h.listeners.disconnected);
+      h.group.remove(h.visual.mesh);
+      h.visual.dispose();
+      if (h.group.parent) h.group.parent.remove(h.group);
+    }
+    this.hands = [];
+  }
+}
+
+// locomotion.js — ölçek sistemi ve hareket.
+// THREE'ye bağımlı değildir (rig: position{x,y,z}, rotation{y}, scale{x,y,z} alanları yeterli);
+// böylece matematik Node'da test edilebilir.
+//
+// ÖLÇEK MODELİ (ayrıntı README'de)
+//   1) Sahne birimi        : 1 birim = 1 metre, MAKETİN kendi metresi.
+//   2) Maket ölçeği        : 1:70 -> 1 gerçek metre = 1/70 sahne birimi.
+//   3) Görüntüleyici ölçeği: "rig" (kamera + eller) grubuna TEK bir uniform ölçek (1/70) verilir.
+//   4) XR tracking         : baş/el pozları ASLA elle çarpılmaz; WebXR'ın verdiği fiziksel (gerçek metre)
+//                            pozlar rig'in içinde kalır, rig ölçeği onları sahneye dönüştürür.
+//   Sonuç: fiziksel göz yüksekliği h metre ise sahnedeki göz yüksekliği h/70 olur (zorlanmaz).
+
+export class ScaleSystem {
+  constructor({ ratio = 70, humanHeight = 1.7, eyeHeight = 1.6 } = {}) {
+    if (!(ratio > 0)) throw new RangeError('ratio > 0 olmalı');
+    this.ratio = ratio;
+    this.humanHeight = humanHeight; // gerçek metre
+    this.eyeHeight = eyeHeight; // gerçek metre (referans; XR'da fiziksel baş yüksekliği kullanılır)
+  }
+
+  /** Görüntüleyici (rig) ölçeği ve tam-ölçek -> maket dönüşümü: 1 / ratio */
+  get viewerScale() {
+    return 1 / this.ratio;
+  }
+
+  get modelFromFullScale() {
+    return 1 / this.ratio;
+  }
+
+  /** Referans göz yüksekliğinin sahne birimindeki karşılığı (≈ 0.02286). */
+  get eyeHeightScaled() {
+    return this.eyeHeight * this.viewerScale;
+  }
+
+  toScene(realMetres) {
+    return realMetres * this.viewerScale;
+  }
+
+  toReal(sceneUnits) {
+    return sceneUnits / this.viewerScale;
+  }
+
+  label() {
+    return `1:${this.ratio}`;
+  }
+}
+
+/** Birim kuaterniyon ile (0,0,-1) vektörünü döndürür -> bakış yönü. */
+export function forwardFromQuaternion(q) {
+  return {
+    x: -2 * (q.x * q.z + q.w * q.y),
+    y: -2 * (q.y * q.z - q.w * q.x),
+    z: -(1 - 2 * (q.x * q.x + q.y * q.y)),
+  };
+}
+
+/** Baş (rig'e göre yerel konum) -> dünya XZ konumu. rig yalnızca Y ekseninde döner. */
+export function headWorldXZ(rigPos, yaw, scale, head) {
+  const c = Math.cos(yaw);
+  const s = Math.sin(yaw);
+  const lx = head.x * scale;
+  const lz = head.z * scale;
+  return { x: rigPos.x + lx * c + lz * s, z: rigPos.z - lx * s + lz * c };
+}
+
+const DEFAULTS = Object.freeze({
+  walkSpeed: 1.6, // m/s, İNSAN ölçeğinde (sahnede bu değer ölçekle küçülür)
+  turnSpeedDeg: 70, // derece/sn
+  walkAccelTau: 0.08, // yürüyüş hız yükselme zaman sabiti (durma ANINDA)
+  turnAccelTau: 0.12, // dönüş yumuşak başlangıç
+  turnDecelTau: 0.04, // dönüş yumuşak bitiş
+  maxDelta: 0.1, // sn; uzun karelerde sıçramayı önler
+  limitReal: 60, // gerçek metre; başlangıçtan en fazla bu kadar uzaklaşılabilir
+});
+
+export class Locomotion {
+  /**
+   * @param {{rig: object, scaleSystem: ScaleSystem, config?: object}} opts
+   */
+  constructor({ rig, scaleSystem, config = {} }) {
+    this.rig = rig;
+    this.scaleSystem = scaleSystem;
+    this.config = { ...DEFAULTS, ...config };
+    this.walkVel = 0; // sahne birimi / sn
+    this.turnVel = 0; // rad / sn
+    this.lastForward = { x: 0, z: -1 }; // rig'e göre yerel yatay bakış (dikey bakışta yedek)
+    this.floorOffset = 0;
+    this.start = { x: 0, z: 0, yaw: 0 }; // sahne birimi / radyan
+    this.state = { walkSpeedWorld: 0, walkSpeedHuman: 0, turnRateDeg: 0 };
+    this.applyViewerScale();
+  }
+
+  applyViewerScale() {
+    const s = this.scaleSystem.viewerScale;
+    this.rig.scale.x = s;
+    this.rig.scale.y = s;
+    this.rig.scale.z = s;
+  }
+
+  /** Başlangıç noktası: gerçek metre (x, z) ve derece (yaw). */
+  setStart({ x = 0, z = 0, yawDeg = 0 } = {}) {
+    this.start = {
+      x: this.scaleSystem.toScene(x),
+      z: this.scaleSystem.toScene(z),
+      yaw: (yawDeg * Math.PI) / 180,
+    };
+    this.reset();
+  }
+
+  /**
+   * 'local-floor' / 'bounded-floor': zemin y=0 -> rig.y = 0, göz yüksekliği DOĞRUDAN fiziksel baştan gelir.
+   * 'local' (yedek): başlangıç baş konumu y≈0 olduğundan referans göz yüksekliği kadar yukarı taşınır.
+   * 'desktop': kamera yerel konumu zaten (0, eyeHeight, 0).
+   */
+  setReferenceSpace(type) {
+    this.floorOffset = type === 'local' ? this.scaleSystem.eyeHeightScaled : 0;
+    this.rig.position.y = this.floorOffset;
+  }
+
+  reset() {
+    this.rig.position.x = this.start.x;
+    this.rig.position.z = this.start.z;
+    this.rig.position.y = this.floorOffset;
+    this.rig.rotation.y = this.start.yaw;
+    this.walkVel = 0;
+    this.turnVel = 0;
+    this.state.walkSpeedWorld = 0;
+    this.state.walkSpeedHuman = 0;
+    this.state.turnRateDeg = 0;
+  }
+
+  /**
+   * @param {number} dt saniye
+   * @param {string|null} gesture 'walk' | 'turnRight' | 'turnLeft' | null
+   * @param {{x:number,y:number,z:number,qx:number,qy:number,qz:number,qw:number}} head
+   *        rig'e göre YEREL baş konumu ve yönelimi (WebXR'dan olduğu gibi; ölçeklenmemiş)
+   */
+  update(dt, gesture, head) {
+    const cfg = this.config;
+    const rig = this.rig;
+    const scale = this.scaleSystem.viewerScale;
+    dt = Math.min(Math.max(dt, 0), cfg.maxDelta);
+
+    const k = (tau) => (tau <= 0 ? 1 : 1 - Math.exp(-dt / tau));
+
+    /* ---- Dönüş: başın dünya konumu sabit kalacak şekilde (kafa etrafında) ---- */
+    const turnMax = (cfg.turnSpeedDeg * Math.PI) / 180;
+    let turnTarget = 0;
+    if (gesture === 'turnRight') turnTarget = -turnMax; // sağa dönüş = Y ekseninde negatif
+    else if (gesture === 'turnLeft') turnTarget = turnMax;
+
+    const turning = turnTarget !== 0;
+    this.turnVel += (turnTarget - this.turnVel) * k(turning ? cfg.turnAccelTau : cfg.turnDecelTau);
+    if (!turning && Math.abs(this.turnVel) < 1e-4) this.turnVel = 0;
+
+    const dYaw = this.turnVel * dt;
+    if (dYaw !== 0) {
+      const before = headWorldXZ(rig.position, rig.rotation.y, scale, head);
+      rig.rotation.y += dYaw;
+      const after = headWorldXZ(rig.position, rig.rotation.y, scale, head);
+      rig.position.x += before.x - after.x;
+      rig.position.z += before.z - after.z;
+    }
+
+    /* ---- Yürüme: yalnızca yatay bakış yönü; dikey bakış etkilemez ---- */
+    const walkTarget = gesture === 'walk' ? cfg.walkSpeed * scale : 0;
+    if (walkTarget === 0) this.walkVel = 0; // bırakınca ANINDA dur
+    else this.walkVel += (walkTarget - this.walkVel) * k(cfg.walkAccelTau);
+
+    if (this.walkVel !== 0) {
+      const q = { x: head.qx, y: head.qy, z: head.qz, w: head.qw };
+      const f = forwardFromQuaternion(q);
+      let fx = f.x;
+      let fz = f.z;
+      const len = Math.hypot(fx, fz);
+      if (len > 1e-3) {
+        fx /= len;
+        fz /= len;
+        this.lastForward.x = fx;
+        this.lastForward.z = fz;
+      } else {
+        fx = this.lastForward.x;
+        fz = this.lastForward.z;
+      }
+      const yaw = rig.rotation.y;
+      const c = Math.cos(yaw);
+      const s = Math.sin(yaw);
+      const wx = fx * c + fz * s;
+      const wz = -fx * s + fz * c;
+      rig.position.x += wx * this.walkVel * dt;
+      rig.position.z += wz * this.walkVel * dt;
+
+      const limit = this.scaleSystem.toScene(cfg.limitReal);
+      const ox = rig.position.x - this.start.x;
+      const oz = rig.position.z - this.start.z;
+      const d = Math.hypot(ox, oz);
+      if (d > limit) {
+        rig.position.x = this.start.x + (ox / d) * limit;
+        rig.position.z = this.start.z + (oz / d) * limit;
+      }
+    }
+
+    this.state.walkSpeedWorld = this.walkVel;
+    this.state.walkSpeedHuman = this.walkVel / scale;
+    this.state.turnRateDeg = (this.turnVel * 180) / Math.PI;
+    return this.state;
+  }
+}
+
+// main.js — uygulama girişi: sahne, render döngüsü, UI ve modüllerin bağlanması.
+
+import * as THREE from 'three';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { GestureEngine, XR_CONFIG, DESKTOP_CONFIG } from './gestures.js';
+import { ScaleSystem, Locomotion } from './locomotion.js';
+import { XRManager } from './xr-manager.js';
+import { XRHandTracker } from './hand-tracking.js';
+import { DesktopHandTracker } from './desktop-hands.js';
+
+/* ================================================================== */
+/* Ayarlar                                                             */
+/* ================================================================== */
+
+const params = new URLSearchParams(location.search);
+const ratioParam = Number(params.get('scale'));
+// ?scale=70 (varsayılan). Oran yalnızca sayfa açılırken seçilir.
+const SCALE_RATIO = Number.isFinite(ratioParam) && ratioParam >= 1 && ratioParam <= 1000 ? ratioParam : 70;
+const scaleSystem = new ScaleSystem({ ratio: SCALE_RATIO, humanHeight: 1.7, eyeHeight: 1.6 });
+
+const $ = (id) => document.getElementById(id);
+const ui = {
+  btnVr: $('btn-vr'),
+  btnCamStart: $('btn-cam-start'),
+  btnCamStop: $('btn-cam-stop'),
+  btnReset: $('btn-reset'),
+  message: $('message'),
+  preview: $('cam-preview'),
+  video: $('cam-video'),
+  overlay: $('cam-overlay'),
+  consent: $('consent'),
+  dbg: {
+    xr: $('d-xr'), hand: $('d-hand'), activeHand: $('d-active-hand'), pinch: $('d-pinch'),
+    walk: $('d-walk'), turn: $('d-turn'), scale: $('d-scale'), eye: $('d-eye'),
+    ratios: $('d-ratios'), fps: $('d-fps'),
+  },
+};
+
+function setMessage(text, level = '') {
+  ui.message.textContent = text;
+  ui.message.className = level;
+}
+
+/* ================================================================== */
+/* Renderer, sahne, rig, kamera                                        */
+/* ================================================================== */
+
+const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.xr.enabled = true;
+$('app').appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0xcfd8e3);
+// Sis, kamera görünüm uzayında ölçülür; görünüm uzayı rig ölçeğini de içerdiğinden
+// bu değerler "insan ölçeğindeki metre" olarak yorumlanır.
+scene.fog = new THREE.Fog(0xcfd8e3, 60, 350);
+
+scene.add(new THREE.HemisphereLight(0xffffff, 0x8a96a6, 1.1));
+const sun = new THREE.DirectionalLight(0xffffff, 1.6);
+sun.position.set(30, 50, 20);
+scene.add(sun);
+
+// RIG: kamera ve eller bunun çocuğudur. Tek ve tutarlı ölçek dönüşümü burada: 1/ratio.
+const rig = new THREE.Group();
+rig.name = 'rig';
+scene.add(rig);
+
+// near/far "insan ölçeğinde metre" (kamera yerel birimi); rig ölçeği dünyaya çevirir.
+const camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.05, 600);
+camera.rotation.order = 'YXZ';
+rig.add(camera);
+
+const locomotion = new Locomotion({ rig, scaleSystem });
+locomotion.setStart({ x: 0, z: 10, yawDeg: 0 }); // gerçek metre cinsinden başlangıç
+locomotion.setReferenceSpace('desktop');
+
+/* ================================================================== */
+/* Ortam: sahne katmanları                                             */
+/*   modelRoot (ölçek 1)  : GLB / GLTF mimari modeller buraya (maket birimi)           */
+/*     └ sample (1/ratio) : örnek ortam, gerçek metre ile çizilip maket ölçeğine indirilir */
+/* ================================================================== */
+
+const modelRoot = new THREE.Group();
+modelRoot.name = 'model-root';
+scene.add(modelRoot);
+
+class GeometryBatch {
+  constructor() {
+    this.geos = [];
+  }
+
+  add(geo, hex) {
+    const c = new THREE.Color(hex);
+    const n = geo.attributes.position.count;
+    const arr = new Float32Array(n * 3);
+    for (let i = 0; i < n; i++) {
+      arr[i * 3] = c.r;
+      arr[i * 3 + 1] = c.g;
+      arr[i * 3 + 2] = c.b;
+    }
+    geo.setAttribute('color', new THREE.BufferAttribute(arr, 3));
+    this.geos.push(geo);
+  }
+
+  box(w, h, d, x, y, z, hex, rotY = 0) {
+    const g = new THREE.BoxGeometry(w, h, d);
+    g.translate(0, h / 2, 0);
+    if (rotY) g.rotateY(rotY);
+    g.translate(x, y, z);
+    this.add(g, hex);
+  }
+
+  cyl(r, h, x, y, z, hex, seg = 14) {
+    const g = new THREE.CylinderGeometry(r, r, h, seg);
+    g.translate(0, h / 2, 0);
+    g.translate(x, y, z);
+    this.add(g, hex);
+  }
+
+  sphere(r, x, y, z, hex) {
+    const g = new THREE.SphereGeometry(r, 14, 10);
+    g.translate(x, y, z);
+    this.add(g, hex);
+  }
+
+  /** Yere yatan yön oku (-Z yönüne bakar, rotY ile döner). */
+  arrow(x, z, rotY, hex, length = 2.4, width = 0.35) {
+    const shaft = new THREE.BoxGeometry(width, 0.03, length * 0.6);
+    shaft.translate(0, 0.015, -length * 0.3);
+    shaft.rotateY(rotY);
+    shaft.translate(x, 0.02, z);
+    this.add(shaft, hex);
+
+    const tri = new THREE.Shape();
+    tri.moveTo(-width * 1.6, 0);
+    tri.lineTo(width * 1.6, 0);
+    tri.lineTo(0, length * 0.4);
+    const head = new THREE.ShapeGeometry(tri);
+    head.rotateX(-Math.PI / 2);
+    head.translate(0, 0.036, -length * 0.6);
+    head.rotateY(rotY);
+    head.translate(x, 0.02, z);
+    this.add(head, hex);
+  }
+
+  /** Duvar; openings: [[başlangıç, bitiş], ...] duvar boyunca metre. Kapı kanadı ve lento eklenir. */
+  wall(ax, az, bx, bz, opts = {}) {
+    const {
+      openings = [], thickness = 0.25, height = 3.2, color = 0xf2efe9,
+      doorColor = 0x8a5a3c, doorHeight = 2.1, swing = 1.1,
+    } = opts;
+    const dx = bx - ax;
+    const dz = bz - az;
+    const L = Math.hypot(dx, dz);
+    const ux = dx / L;
+    const uz = dz / L;
+    const theta = Math.atan2(-dz, dx);
+    const seg = (s, e, base, h) => {
+      if (e - s < 1e-6) return;
+      const mid = (s + e) / 2;
+      this.box(e - s, h, thickness, ax + ux * mid, base, az + uz * mid, color, theta);
+    };
+    let cursor = 0;
+    for (const [from, to] of openings.slice().sort((p, q) => p[0] - q[0])) {
+      seg(cursor, from, 0, height);
+      seg(from, to, doorHeight, height - doorHeight); // lento
+      const wLeaf = to - from - 0.06;
+      const leaf = new THREE.BoxGeometry(wLeaf, doorHeight - 0.05, 0.05);
+      leaf.translate(wLeaf / 2, (doorHeight - 0.05) / 2, 0);
+      leaf.rotateY(theta + swing);
+      leaf.translate(ax + ux * (from + 0.03), 0, az + uz * (from + 0.03));
+      this.add(leaf, doorColor);
+      cursor = to;
+    }
+    seg(cursor, L, 0, height);
+  }
+
+  build() {
+    const merged = mergeGeometries(this.geos, false);
+    for (const g of this.geos) g.dispose();
+    this.geos = [];
+    return merged;
+  }
+}
+
+function labelSprite(text, color) {
+  const c = document.createElement('canvas');
+  c.width = 128;
+  c.height = 128;
+  const g = c.getContext('2d');
+  g.fillStyle = color;
+  g.beginPath();
+  g.arc(64, 64, 58, 0, Math.PI * 2);
+  g.fill();
+  g.fillStyle = '#fff';
+  g.font = 'bold 78px system-ui, sans-serif';
+  g.textAlign = 'center';
+  g.textBaseline = 'middle';
+  g.fillText(text, 64, 70);
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true }));
+  sprite.scale.set(4, 4, 1);
+  return sprite;
+}
+
+/** Örnek mimari ortam. Tüm ölçüler GERÇEK METRE; grup 1/ratio ile maket ölçeğine indirilir. */
+function buildSampleEnvironment() {
+  const root = new THREE.Group();
+  root.name = 'sample-architecture';
+  const b = new GeometryBatch();
+
+  // --- Bina: 14 x 10 m, 3.2 m yüksekliğinde duvarlar, kapılar ---
+  b.box(14, 0.04, 10, 0, 0, -11, 0xe6dccb); // zemin döşemesi
+  b.wall(-7, -16, 7, -16); // kuzey (dolu)
+  b.wall(7, -16, 7, -6, { openings: [[4, 6]] }); // doğu, kapılı
+  b.wall(7, -6, -7, -6, { openings: [[6, 8]] }); // güney, ana kapı (x = 1 … -1)
+  b.wall(-7, -6, -7, -16, { openings: [[4, 6]] }); // batı, kapılı
+  b.wall(0, -16, 0, -6, { openings: [[6.5, 8.5]], thickness: 0.2 }); // ara bölme
+  b.wall(-7, -11, 0, -11, { openings: [[2, 4]], thickness: 0.2 }); // ikinci bölme
+
+  // --- Farklı yüksekliklerde kutular ---
+  const heights = [0.4, 0.8, 1.2, 1.7, 2.4, 3.2];
+  heights.forEach((h, i) => {
+    const t = i / (heights.length - 1);
+    const color = new THREE.Color().setHSL(0.58 - 0.5 * t, 0.55, 0.55).getHex();
+    b.box(1.4, h, 1.4, -7.5 + i * 3, 0, -1.5, color);
+  });
+
+  // --- Ölçek referansları ---
+  b.cyl(0.2, 1.35, 3, 0.35, 6, 0xf08a3c); // 1.70 m insan figürü (gövde + kafa)
+  b.sphere(0.11, 3, 1.6, 6, 0xf5c6a0);
+  b.cyl(0.13, 0.9, 4.2, 0.2, 6, 0xf08a3c); // çocuk (1.1 m)
+  b.sphere(0.085, 4.2, 1.0, 6, 0xf5c6a0);
+  for (let i = 0; i < 10; i++) b.cyl(0.04, 0.2, -3, i * 0.2, 6, i % 2 ? 0xffffff : 0xd9342b, 10); // 2 m ölçüm direği
+  for (let i = 0; i < 6; i++) b.box(2, 0.17 * (i + 1), 0.3, 9, 0, 3.2 - i * 0.3, 0xb9b2a6); // 17 cm basamaklar
+  b.box(4.5, 0.9, 1.8, -11, 0.25, 3, 0x4a6fa5); // araç boyutunda kutu
+  b.box(2.4, 0.6, 1.7, -11.2, 1.15, 3, 0x3b5a88);
+
+  // --- Yürüyüş şeridi: 5 m aralıklı çizgiler ---
+  for (let z = 10; z >= -5; z -= 5) b.box(2.4, 0.02, 0.12, 0, 0.02, z, 0x2d2d2d);
+  b.box(0.12, 0.02, 15.5, -1.2, 0.02, 2.25, 0x2d2d2d);
+  b.box(0.12, 0.02, 15.5, 1.2, 0.02, 2.25, 0x2d2d2d);
+
+  // --- Yön işaretleri: yer okları ve renkli kuleler (N kırmızı, E yeşil, S mavi, W sarı) ---
+  b.arrow(0, 7.5, 0, 0x2fbf71); // kuzeye bakan ok (başlangıç yönü)
+  b.arrow(0, 12.5, Math.PI, 0x777777); // güneye bakan ok
+  const towers = [
+    [0, -30, 0xe5484d], [30, 0, 0x30a46c], [0, 30, 0x3e63dd], [-30, 0, 0xf5d90a],
+  ];
+  for (const [x, z, color] of towers) b.box(1.2, 8, 1.2, x, 0, z, color);
+
+  const mesh = new THREE.Mesh(
+    b.build(),
+    new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.9, metalness: 0 }),
+  );
+  mesh.name = 'architecture';
+  root.add(mesh);
+
+  // Zemin ve grid (1 m)
+  const ground = new THREE.Mesh(
+    new THREE.PlaneGeometry(400, 400).rotateX(-Math.PI / 2),
+    new THREE.MeshStandardMaterial({ color: 0xdfe5ec, roughness: 1 }),
+  );
+  root.add(ground);
+  const grid = new THREE.GridHelper(200, 200, 0x7d8794, 0xaeb7c4);
+  grid.position.y = 0.01;
+  root.add(grid);
+
+  // Kardinal etiketler
+  for (const [text, x, z, color] of [
+    ['N', 0, -30, '#e5484d'], ['E', 30, 0, '#30a46c'], ['S', 0, 30, '#3e63dd'], ['W', -30, 0, '#c9a800'],
+  ]) {
+    const s = labelSprite(text, color);
+    s.position.set(x, 10.5, z);
+    root.add(s);
+  }
+
+  root.scale.setScalar(scaleSystem.modelFromFullScale); // gerçek metre -> maket
+  return root;
+}
+
+let sampleEnvironment = buildSampleEnvironment();
+modelRoot.add(sampleEnvironment);
+
+function disposeObject(obj) {
+  obj.traverse((o) => {
+    if (o.geometry) o.geometry.dispose();
+    if (o.material) {
+      for (const m of Array.isArray(o.material) ? o.material : [o.material]) {
+        for (const key of Object.keys(m)) if (m[key] && m[key].isTexture) m[key].dispose();
+        m.dispose();
+      }
+    }
+  });
+}
+
+/**
+ * Modüler model yükleme (.glb / .gltf).
+ * @param {string} url
+ * @param {{authored?: 'maquette'|'full'|number, position?: number[], rotationY?: number, replaceSample?: boolean}} opts
+ *   authored: 'maquette' (varsayılan) -> dosya zaten 1:ratio maket (1 birim = 1 m maket) ise ölçek 1.
+ *             'full'    -> dosya gerçek ölçekli (1 birim = 1 m bina) ise 1/ratio uygulanır.
+ *             number    -> dosya biriminden maket metresine açık çarpan.
+ */
+async function loadModel(url, { authored = 'maquette', position = [0, 0, 0], rotationY = 0, replaceSample = false } = {}) {
+  const { GLTFLoader } = await import('three/addons/loaders/GLTFLoader.js');
+  const gltf = await new GLTFLoader().loadAsync(url);
+  const k = authored === 'full' ? scaleSystem.modelFromFullScale : typeof authored === 'number' ? authored : 1;
+  const obj = gltf.scene;
+  obj.scale.setScalar(k);
+  obj.position.set(...position);
+  obj.rotation.y = rotationY;
+  if (replaceSample && sampleEnvironment) {
+    modelRoot.remove(sampleEnvironment);
+    disposeObject(sampleEnvironment);
+    sampleEnvironment = null;
+  }
+  modelRoot.add(obj);
+  return obj;
+}
+
+/* ================================================================== */
+/* Jest motoru, takipçiler, XR                                         */
+/* ================================================================== */
+
+const engine = new GestureEngine(DESKTOP_CONFIG);
+const xrHands = new XRHandTracker(renderer, rig);
+const desktopHands = new DesktopHandTracker({ video: ui.video, overlay: ui.overlay });
+
+// Masaüstü fare ile bakış (XR dışında). Yaw/pitch kameranın yerel dönüşüdür.
+const look = { yaw: 0, pitch: 0 };
+function applyDesktopCamera() {
+  camera.position.set(0, scaleSystem.eyeHeight, 0); // XR dışında baş takibi yok -> referans göz yüksekliği
+  camera.rotation.set(look.pitch, look.yaw, 0);
+  camera.scale.set(1, 1, 1);
+}
+applyDesktopCamera();
+
+let noHandsSince = 0; // XR: el görünmediği süre başlangıcı
+
+const xr = new XRManager({
+  renderer,
+  camera,
+  onMessage: (level, text) => setMessage(text, level),
+  onStart: ({ referenceSpaceType, handTrackingEnabled }) => {
+    desktopHands.stop(); // XR ile webcam işleyicisi çakışmasın
+    ui.preview.hidden = true;
+    engine.setConfig(XR_CONFIG);
+    locomotion.setReferenceSpace(referenceSpaceType);
+    locomotion.reset();
+    noHandsSince = performance.now();
+    ui.btnVr.textContent = 'Exit VR';
+    ui.btnCamStart.disabled = true;
+    ui.btnCamStop.disabled = true;
+    if (handTrackingEnabled !== false) {
+      setMessage('VR oturumu başladı. Kontrolcüleri bırakıp ellerinizi gösterin (el takibi).', 'ok');
+    }
+  },
+  onEnd: () => {
+    engine.setConfig(DESKTOP_CONFIG);
+    locomotion.setReferenceSpace('desktop');
+    applyDesktopCamera();
+    onResize();
+    ui.btnVr.textContent = 'Enter VR';
+    ui.btnCamStart.disabled = false;
+    ui.btnCamStop.disabled = true;
+    setMessage('VR oturumu sonlandı. Masaüstü moduna dönüldü.', 'ok');
+  },
+});
+
+/* ================================================================== */
+/* UI olayları                                                         */
+/* ================================================================== */
+
+function onResize() {
+  if (renderer.xr.isPresenting) return;
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+}
+window.addEventListener('resize', onResize);
+
+ui.btnVr.addEventListener('click', async () => {
+  ui.btnVr.disabled = true;
+  try {
+    await xr.enter();
+  } catch (err) {
+    console.error(err);
+    setMessage(`VR hatası: ${err && err.message ? err.message : err}`, 'error');
+  } finally {
+    ui.btnVr.disabled = false;
+  }
+});
+
+function askConsent() {
+  return new Promise((resolve) => {
+    const dlg = ui.consent;
+    if (typeof dlg.showModal !== 'function') {
+      resolve(window.confirm('Webcam görüntüsü yalnızca tarayıcınızda işlenecek. Kamerayı başlatmak istiyor musunuz?'));
+      return;
+    }
+    dlg.returnValue = '';
+    const onClose = () => {
+      dlg.removeEventListener('close', onClose);
+      resolve(dlg.returnValue === 'allow');
+    };
+    dlg.addEventListener('close', onClose);
+    dlg.showModal();
+  });
+}
+
+ui.btnCamStart.addEventListener('click', async () => {
+  if (renderer.xr.isPresenting || desktopHands.status === 'loading' || desktopHands.running) return;
+  if (!(await askConsent())) {
+    setMessage('Kamera izni verilmedi; webcam el takibi başlatılmadı.', 'warn');
+    return;
+  }
+  ui.btnCamStart.disabled = true;
+  setMessage('Kamera ve el modeli yükleniyor… (ilk seferde birkaç saniye sürebilir)');
+  try {
+    await desktopHands.start();
+    ui.preview.hidden = false;
+    ui.btnCamStop.disabled = false;
+    setMessage('Kamera açık. Elinizi gösterin: başparmak+işaret = ileri.', 'ok');
+  } catch (err) {
+    console.error(err);
+    ui.preview.hidden = true;
+    ui.btnCamStart.disabled = false;
+    setMessage(err.message, 'error');
+  }
+});
+
+ui.btnCamStop.addEventListener('click', () => {
+  desktopHands.stop();
+  engine.reset();
+  ui.preview.hidden = true;
+  ui.btnCamStart.disabled = false;
+  ui.btnCamStop.disabled = true;
+  setMessage('Kamera durduruldu.');
+});
+
+ui.btnReset.addEventListener('click', () => {
+  locomotion.reset();
+  look.yaw = 0;
+  look.pitch = 0;
+  if (!renderer.xr.isPresenting) applyDesktopCamera();
+  setMessage('Konum sıfırlandı.');
+});
+
+// Fare ile bakış
+const dom = renderer.domElement;
+let dragging = false;
+let lastX = 0;
+let lastY = 0;
+dom.addEventListener('pointerdown', (e) => {
+  if (renderer.xr.isPresenting) return;
+  dragging = true;
+  lastX = e.clientX;
+  lastY = e.clientY;
+  dom.setPointerCapture(e.pointerId);
+});
+dom.addEventListener('pointermove', (e) => {
+  if (!dragging || renderer.xr.isPresenting) return;
+  look.yaw -= (e.clientX - lastX) * 0.004;
+  look.pitch = Math.max(-1.45, Math.min(1.45, look.pitch - (e.clientY - lastY) * 0.004));
+  lastX = e.clientX;
+  lastY = e.clientY;
+  applyDesktopCamera();
+});
+const endDrag = () => { dragging = false; };
+dom.addEventListener('pointerup', endDrag);
+dom.addEventListener('pointercancel', endDrag);
+
+// Klavye testi: W = ileri, E = sağa dön, Q = sola dön (en son basılan tuş geçerli)
+const KEY_GESTURE = { w: 'walk', e: 'turnRight', q: 'turnLeft' };
+const keyStack = [];
+window.addEventListener('keydown', (e) => {
+  const k = e.key.toLowerCase();
+  if (KEY_GESTURE[k] && !e.repeat && !keyStack.includes(k)) keyStack.push(k);
+});
+window.addEventListener('keyup', (e) => {
+  const i = keyStack.indexOf(e.key.toLowerCase());
+  if (i >= 0) keyStack.splice(i, 1);
+});
+window.addEventListener('blur', () => { keyStack.length = 0; });
+
+/* ================================================================== */
+/* Debug paneli                                                        */
+/* ================================================================== */
+
+const GESTURE_LABEL = {
+  walk: 'İşaret+başparmak (ileri)',
+  turnRight: 'Serçe+başparmak (sağa)',
+  turnLeft: 'Yüzük+başparmak (sola)',
+};
+const HAND_LABEL = { left: 'sol', right: 'sağ' };
+const fmt2 = (v) => (Number.isFinite(v) ? v.toFixed(2) : '–');
+const ratioText = (r) => (r ? `${fmt2(r.index)}/${fmt2(r.ring)}/${fmt2(r.pinky)}` : '–');
+
+ui.dbg.scale.textContent = `${scaleSystem.label()} (×${scaleSystem.viewerScale.toFixed(5)})`;
+
+let lastDebug = 0;
+let fpsFrames = 0;
+let fpsStart = 0;
+let fps = 0;
+
+function updateDebug(now, result, source, head, presenting) {
+  const d = ui.dbg;
+  if (presenting) {
+    const { hands, controllers } = xr.inputCounts();
+    d.xr.textContent = `immersive-vr (${xr.referenceSpaceType})`;
+    const ht = xr.handTrackingEnabled === false ? 'etkin değil' : hands > 0 ? 'aktif' : 'bekleniyor';
+    d.hand.textContent = `WebXR ${ht} · el:${hands} kontrolcü:${controllers} · L${result.tracked.left ? '✓' : '✗'} R${result.tracked.right ? '✓' : '✗'}`;
+  } else {
+    d.xr.textContent = xr.supported ? 'Masaüstü (VR hazır)' : 'Masaüstü (immersive-vr yok)';
+    const st = { off: 'kamera kapalı', loading: 'yükleniyor', running: 'MediaPipe aktif', error: 'hata' }[desktopHands.status];
+    d.hand.textContent = `${st} · L${result.tracked.left ? '✓' : '✗'} R${result.tracked.right ? '✓' : '✗'}`;
+  }
+  d.activeHand.textContent = source === 'klavye' ? 'klavye' : result.hand ? HAND_LABEL[result.hand] : '–';
+  d.pinch.textContent = source === 'klavye' ? `klavye (${keyStack[keyStack.length - 1] || ''})` : GESTURE_LABEL[result.gesture] || '–';
+  const st = locomotion.state;
+  d.walk.textContent = `${st.walkSpeedHuman.toFixed(2)} m/s · ${st.walkSpeedWorld.toFixed(5)} b/s`;
+  d.turn.textContent = `${st.turnRateDeg.toFixed(0)} °/s`;
+  const sceneEye = rig.position.y + head.y * scaleSystem.viewerScale;
+  d.eye.textContent = `${head.y.toFixed(2)} m → ${sceneEye.toFixed(5)} b`;
+  d.ratios.textContent = `L ${ratioText(result.ratios.left)} · R ${ratioText(result.ratios.right)}`;
+  d.ratios.title = 'İşaret / yüzük / serçe: başparmağa normalize mesafe (küçük = pinch)';
+  d.fps.textContent = String(fps);
+}
+
+/* ================================================================== */
+/* Ana döngü (masaüstü ve VR için tek: renderer.setAnimationLoop)       */
+/* ================================================================== */
+
+const head = { x: 0, y: 0, z: 0, qx: 0, qy: 0, qz: 0, qw: 1 };
+const _mid = new THREE.Vector3();
+
+function readHead(presenting) {
+  let pos = camera.position;
+  let quat = camera.quaternion;
+  if (presenting) {
+    const xrCam = renderer.xr.getCamera();
+    const eyes = xrCam.cameras;
+    if (eyes && eyes.length >= 2) {
+      // Baş merkezi = iki göz kamerasının orta noktası (rig'e göre, fiziksel metre)
+      _mid.copy(eyes[0].position).add(eyes[1].position).multiplyScalar(0.5);
+      pos = _mid;
+      quat = xrCam.quaternion;
+    } else if (eyes && eyes.length === 1) {
+      pos = eyes[0].position;
+      quat = xrCam.quaternion;
+    }
+  }
+  head.x = pos.x; head.y = pos.y; head.z = pos.z;
+  head.qx = quat.x; head.qy = quat.y; head.qz = quat.z; head.qw = quat.w;
+  return head;
+}
+
+let lastTime = 0;
+renderer.setAnimationLoop((time) => {
+  const dt = lastTime ? (time - lastTime) / 1000 : 0;
+  lastTime = time;
+  const presenting = renderer.xr.isPresenting;
+
+  // 1) El verisi -> ortak jest motoru
+  let input;
+  if (presenting) {
+    input = xrHands.sample();
+  } else {
+    desktopHands.update();
+    input = desktopHands.getHands();
+  }
+  const result = engine.update(input);
+
+  // 2) Klavye (yalnızca masaüstü ve el jesti yokken)
+  let gesture = result.gesture;
+  let source = 'el';
+  if (!presenting && !gesture && keyStack.length) {
+    gesture = KEY_GESTURE[keyStack[keyStack.length - 1]];
+    source = 'klavye';
+  }
+
+  // 3) Hareket
+  const h = readHead(presenting);
+  locomotion.update(dt, gesture, h);
+
+  // 4) Geri bildirim
+  if (presenting) {
+    xrHands.updateVisuals(result);
+    if (result.anyTracked) noHandsSince = 0;
+    else if (!noHandsSince) noHandsSince = time;
+    let warning = '';
+    if (xr.handTrackingEnabled === false) warning = 'El takibi etkin değil';
+    else if (noHandsSince && time - noHandsSince > 3000) warning = 'Ellerinizi gösterin';
+    xr.hud.update({ gesture, left: result.tracked.left, right: result.tracked.right, warning });
+  } else {
+    desktopHands.setHighlight(result.pinched);
+  }
+
+  renderer.render(scene, camera);
+
+  // 5) FPS ve debug (DOM güncellemesi seyrekleştirilir)
+  fpsFrames++;
+  if (time - fpsStart >= 500) {
+    fps = Math.round((fpsFrames * 1000) / (time - fpsStart));
+    fpsFrames = 0;
+    fpsStart = time;
+  }
+  if (time - lastDebug >= 250) {
+    lastDebug = time;
+    updateDebug(time, result, source, h, presenting);
+  }
+});
+
+/* ================================================================== */
+/* Başlangıç ve temizlik                                               */
+/* ================================================================== */
+
+(async function init() {
+  const ok = await xr.checkSupport();
+  ui.btnVr.disabled = !ok;
+  if (!ok) {
+    ui.btnVr.title = 'Bu tarayıcı/cihaz immersive-vr desteklemiyor';
+    setMessage('VR bu cihazda kullanılamıyor (WebXR immersive-vr yok). Masaüstü modunda "Start Camera" ile deneyebilirsiniz.', 'warn');
+  } else {
+    setMessage('VR hazır. Quest 3 Browser\'da Enter VR\'a basın veya masaüstünde Start Camera ile deneyin.');
+  }
+
+  // İsteğe bağlı model: ?model=assets/models/ornek.glb&authored=full|maquette
+  const modelUrl = params.get('model');
+  if (modelUrl) {
+    try {
+      const authored = params.get('authored') === 'full' ? 'full' : 'maquette';
+      await loadModel(modelUrl, { authored, replaceSample: params.get('replace') === '1' });
+      setMessage(`Model yüklendi: ${modelUrl}`, 'ok');
+    } catch (err) {
+      console.error(err);
+      setMessage(`Model yüklenemedi: ${err && err.message ? err.message : err}`, 'error');
+    }
+  }
+})();
+
+function dispose() {
+  renderer.setAnimationLoop(null);
+  desktopHands.stop();
+  xrHands.dispose();
+  xr.dispose();
+  window.removeEventListener('resize', onResize);
+  disposeObject(scene);
+  renderer.dispose();
+}
+window.addEventListener('pagehide', dispose, { once: true });
+
+// Konsoldan kullanım: webxrApp.loadModel('assets/models/model.glb', { authored: 'full' })
+window.webxrApp = { loadModel, scaleSystem, locomotion, engine, scene, renderer, dispose };
+
+// xr-manager.js — immersive-vr oturum yaşam döngüsü + VR içi 3D durum göstergesi (HUD).
+
+import * as THREE from 'three';
+
+/* ------------------------------------------------------------------ */
+/* VR durum göstergesi: görüşü kapatmayan küçük, kameraya sabit panel  */
+/* ------------------------------------------------------------------ */
+
+function roundRectPath(g, x, y, w, h, r) {
+  g.beginPath();
+  g.moveTo(x + r, y);
+  g.lineTo(x + w - r, y);
+  g.quadraticCurveTo(x + w, y, x + w, y + r);
+  g.lineTo(x + w, y + h - r);
+  g.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  g.lineTo(x + r, y + h);
+  g.quadraticCurveTo(x, y + h, x, y + h - r);
+  g.lineTo(x, y + r);
+  g.quadraticCurveTo(x, y, x + r, y);
+  g.closePath();
+}
+
+export class XRStatusHud {
+  constructor(camera) {
+    this.canvas = document.createElement('canvas');
+    this.canvas.width = 320;
+    this.canvas.height = 128;
+    this.ctx = this.canvas.getContext('2d');
+    this.texture = new THREE.CanvasTexture(this.canvas);
+    this.texture.colorSpace = THREE.SRGBColorSpace;
+    this.geometry = new THREE.PlaneGeometry(0.2, 0.08);
+    this.material = new THREE.MeshBasicMaterial({
+      map: this.texture,
+      transparent: true,
+      depthTest: false,
+      depthWrite: false,
+      toneMapped: false,
+    });
+    this.mesh = new THREE.Mesh(this.geometry, this.material);
+    // Kamera yerel birimleri (fiziksel metre): 0.6 m ileride, görüş alanının alt kısmında.
+    this.mesh.position.set(0, -0.2, -0.6);
+    this.mesh.renderOrder = 999;
+    this.mesh.visible = false;
+    this.camera = camera;
+    camera.add(this.mesh);
+    this.key = '';
+  }
+
+  setVisible(v) {
+    this.mesh.visible = v;
+    if (!v) this.key = '';
+  }
+
+  update({ gesture, left, right, warning }) {
+    const key = `${gesture}|${+!!left}|${+!!right}|${warning || ''}`;
+    if (key === this.key) return; // yalnızca durum değişince yeniden çiz
+    this.key = key;
+
+    const g = this.ctx;
+    const W = this.canvas.width;
+    g.clearRect(0, 0, W, this.canvas.height);
+    g.fillStyle = 'rgba(10,14,24,0.62)';
+    roundRectPath(g, 2, 2, W - 4, this.canvas.height - 4, 20);
+    g.fill();
+
+    if (warning) {
+      g.fillStyle = '#ffd180';
+      g.font = 'bold 17px system-ui, sans-serif';
+      g.textAlign = 'center';
+      g.textBaseline = 'middle';
+      g.fillText(warning, W / 2, 22);
+    }
+
+    const items = [
+      ['turnLeft', W * 0.2],
+      ['walk', W * 0.5],
+      ['turnRight', W * 0.8],
+    ];
+    const cy = 66;
+    for (const [name, cx] of items) {
+      const active = gesture === name;
+      g.fillStyle = active ? '#38e07b' : 'rgba(255,255,255,0.14)';
+      roundRectPath(g, cx - 30, cy - 30, 60, 60, 14);
+      g.fill();
+      g.fillStyle = active ? '#04210f' : 'rgba(255,255,255,0.75)';
+      g.beginPath();
+      if (name === 'walk') {
+        g.moveTo(cx, cy - 16); g.lineTo(cx + 16, cy + 12); g.lineTo(cx - 16, cy + 12);
+      } else if (name === 'turnLeft') {
+        g.moveTo(cx - 16, cy); g.lineTo(cx + 12, cy - 16); g.lineTo(cx + 12, cy + 16);
+      } else {
+        g.moveTo(cx + 16, cy); g.lineTo(cx - 12, cy - 16); g.lineTo(cx - 12, cy + 16);
+      }
+      g.closePath();
+      g.fill();
+    }
+
+    g.font = 'bold 15px system-ui, sans-serif';
+    g.textBaseline = 'middle';
+    const dot = (label, x, ok) => {
+      g.fillStyle = ok ? '#38e07b' : '#ff6b6b';
+      g.beginPath();
+      g.arc(x, 111, 6, 0, Math.PI * 2);
+      g.fill();
+      g.fillStyle = 'rgba(255,255,255,0.85)';
+      g.textAlign = 'left';
+      g.fillText(label, x + 12, 111);
+    };
+    dot('L', W * 0.36, left);
+    dot('R', W * 0.58, right);
+
+    this.texture.needsUpdate = true;
+  }
+
+  dispose() {
+    this.camera.remove(this.mesh);
+    this.geometry.dispose();
+    this.material.dispose();
+    this.texture.dispose();
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Oturum yöneticisi                                                   */
+/* ------------------------------------------------------------------ */
+
+export class XRManager {
+  /**
+   * @param {{renderer: THREE.WebGLRenderer, camera: THREE.Camera,
+   *          onStart?: Function, onEnd?: Function, onMessage?: (level:string, text:string)=>void}} opts
+   */
+  constructor({ renderer, camera, onStart, onEnd, onMessage }) {
+    this.renderer = renderer;
+    this.camera = camera;
+    this.onStart = onStart || (() => {});
+    this.onEnd = onEnd || (() => {});
+    this.onMessage = onMessage || (() => {});
+    this.session = null;
+    this.supported = false;
+    this.referenceSpaceType = null;
+    this.handTrackingEnabled = null; // true / false / null (bilinmiyor)
+    this.hud = new XRStatusHud(camera);
+    this._onSessionEnd = this._onSessionEnd.bind(this);
+    this._onInputSourcesChange = () => {};
+  }
+
+  get isPresenting() {
+    return !!this.session;
+  }
+
+  /** Cihaz/tarayıcı immersive-vr destekliyor mu? */
+  async checkSupport() {
+    try {
+      this.supported = !!(navigator.xr && (await navigator.xr.isSessionSupported('immersive-vr')));
+    } catch (err) {
+      console.warn('isSessionSupported hata verdi:', err);
+      this.supported = false;
+    }
+    return this.supported;
+  }
+
+  /** Giriş kaynaklarından kontrolcü ve el sayısı. */
+  inputCounts() {
+    let hands = 0;
+    let controllers = 0;
+    if (this.session) {
+      for (const src of this.session.inputSources) {
+        if (src.hand) hands += 1;
+        else controllers += 1;
+      }
+    }
+    return { hands, controllers };
+  }
+
+  /** Enter VR: oturumu başlatır; oturum varsa sonlandırır. Kullanıcı jesti (click) içinde çağrılmalı. */
+  async enter() {
+    if (this.session) {
+      await this.session.end();
+      return;
+    }
+    if (!navigator.xr) {
+      this.onMessage('error', 'Bu tarayıcı WebXR desteklemiyor. Quest 3 Browser (veya WebXR destekli bir tarayıcı) kullanın.');
+      return;
+    }
+
+    let session;
+    try {
+      session = await navigator.xr.requestSession('immersive-vr', {
+        optionalFeatures: ['hand-tracking', 'local-floor'],
+      });
+    } catch (err) {
+      console.error('requestSession başarısız:', err);
+      this.onMessage('error', `VR oturumu başlatılamadı: ${err && err.message ? err.message : err}`);
+      return;
+    }
+
+    try {
+      // Özellik durumu: enabledFeatures her tarayıcıda yok -> null = bilinmiyor.
+      const enabled = session.enabledFeatures ? Array.from(session.enabledFeatures) : null;
+      this.handTrackingEnabled = enabled ? enabled.includes('hand-tracking') : null;
+
+      // Referans alanı: önce local-floor, yoksa local (yedek).
+      let refType = 'local-floor';
+      try {
+        await session.requestReferenceSpace('local-floor');
+      } catch (_) {
+        refType = 'local';
+        this.onMessage('warn', 'local-floor desteklenmiyor; "local" referans alanı yedeği kullanılıyor.');
+      }
+      this.renderer.xr.setReferenceSpaceType(refType);
+
+      session.addEventListener('end', this._onSessionEnd);
+      this._onInputSourcesChange = () => {};
+      session.addEventListener('inputsourceschange', this._onInputSourcesChange);
+
+      await this.renderer.xr.setSession(session);
+      this.session = session;
+      this.referenceSpaceType = refType;
+      this.hud.setVisible(true);
+
+      if (this.handTrackingEnabled === false) {
+        this.onMessage('warn', 'Bu oturumda el takibi (hand-tracking) etkin değil. Quest ayarlarından el takibini açın.');
+      }
+      this.onStart({ referenceSpaceType: refType, handTrackingEnabled: this.handTrackingEnabled });
+    } catch (err) {
+      console.error('XR oturumu kurulamadı:', err);
+      this.onMessage('error', `XR oturumu kurulamadı: ${err && err.message ? err.message : err}`);
+      try {
+        session.removeEventListener('end', this._onSessionEnd);
+        await session.end();
+      } catch (_) { /* oturum zaten kapanmış olabilir */ }
+      this.session = null;
+    }
+  }
+
+  _onSessionEnd(event) {
+    const session = event && event.target ? event.target : this.session;
+    if (session) {
+      session.removeEventListener('end', this._onSessionEnd);
+      session.removeEventListener('inputsourceschange', this._onInputSourcesChange);
+    }
+    this.session = null;
+    this.referenceSpaceType = null;
+    this.hud.setVisible(false);
+    this.onEnd();
+  }
+
+  async dispose() {
+    if (this.session) {
+      try { await this.session.end(); } catch (_) { /* yoksay */ }
+    }
+    this.hud.dispose();
+  }
+}
+
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+    }
+  }
+  </script>
+</head>
+<body>
+  <div id="app"></div>
+
+  <header id="ui">
+    <h1>WebXR El Takibi · 1:70 Maket</h1>
+    <div class="buttons">
+      <button id="btn-vr" class="primary" disabled>Enter VR</button>
+      <button id="btn-cam-start">Start Camera</button>
+      <button id="btn-cam-stop" disabled>Stop Camera</button>
+      <button id="btn-reset">Reset Position</button>
+    </div>
+    <p id="message" role="status"></p>
+    <p class="hint">
+      Pinch: <b>baş+işaret</b> = ileri · <b>baş+serçe</b> = sağa dön · <b>baş+yüzük</b> = sola dön.
+      Klavye testi: W / E / Q. Fare ile sürükleyerek etrafa bakabilirsiniz.
+    </p>
+  </header>
+
+  <aside id="debug" aria-label="Debug paneli">
+    <h2>Debug</h2>
+    <table>
+      <tr><th>XR session</th><td id="d-xr">–</td></tr>
+      <tr><th>Hand tracking</th><td id="d-hand">–</td></tr>
+      <tr><th>Aktif el</th><td id="d-active-hand">–</td></tr>
+      <tr><th>Aktif pinch</th><td id="d-pinch">–</td></tr>
+      <tr><th>İleri hız</th><td id="d-walk">0</td></tr>
+      <tr><th>Dönüş hızı</th><td id="d-turn">0</td></tr>
+      <tr><th>Ölçek</th><td id="d-scale">–</td></tr>
+      <tr><th>Göz yüksekliği</th><td id="d-eye">–</td></tr>
+      <tr><th>Pinch oranları</th><td id="d-ratios">–</td></tr>
+      <tr><th>FPS</th><td id="d-fps">–</td></tr>
+    </table>
+  </aside>
+
+  <div id="cam-preview" hidden>
+    <div class="mirror">
+      <video id="cam-video" playsinline muted></video>
+      <canvas id="cam-overlay"></canvas>
+    </div>
+  </div>
+
+  <dialog id="consent">
+    <form method="dialog">
+      <h2>Kamera izni</h2>
+      <p>Masaüstü el takibi için webcam görüntüsü kullanılacak. Görüntü yalnızca tarayıcınızda işlenir,
+         hiçbir yere gönderilmez veya kaydedilmez. Devam etmek istiyor musunuz?</p>
+      <menu>
+        <button value="cancel">İptal</button>
+        <button value="allow" class="primary">İzin ver</button>
+      </menu>
+    </form>
+  </dialog>
+
+  <script type="module" src="js/main.js"></script>
+</body>
+</html>
+
+{
+  "name": "webxr-quest3-hand-locomotion",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "WebXR Quest 3 hand tracking locomotion, 1:70 scale. Sadece testler için package.json; yayın için build gerekmez.",
+  "scripts": {
+    "test": "node --test tests/gestures.test.js tests/locomotion.test.js"
+  }
+}
+
+# WebXR Quest 3 · El Takibiyle VR Gezinme (1:70 Maket Ölçeği)
+
+Meta Quest 3 (native WebXR Hand Tracking) ve masaüstü (webcam + MediaPipe) üzerinde çalışan, kontrolcüsüz,
+yalnızca el hareketleriyle gezilen Three.js deneyimi. Backend, Node sunucusu veya build adımı **gerekmez**;
+saf statik dosyalardır ve GitHub Pages'te çalışır.
+
+## Doğrulama durumu (dürüst not)
+
+| Madde | Durum |
+|---|---|
+| Jest algılama + hareket + ölçek matematiği | **Otomatik testlerle doğrulandı** (`npm test`, 34 test, Node) |
+| Tüm JS dosyalarında sözdizimi | `node --check` ile doğrulandı |
+| Quest 3'te Enter VR, native hand tracking, jest hissi, eşik ayarı | **Gerçek cihazda test EDİLMEDİ** |
+| Masaüstünde webcam + MediaPipe | **Gerçek webcam ile test EDİLMEDİ** |
+
+Eşik değerleri (`js/gestures.js` → `XR_CONFIG`, `DESKTOP_CONFIG`) makul başlangıç değerleridir; cihazda
+denerken ayarlanması gerekebilir. Kesin davranış için aşağıdaki Quest test listesini uygulayın.
+
+## Dosya yapısı
+
+```text
+webxr-quest3/
+├── index.html            # arayüz + importmap (three@0.160.0, jsDelivr)
+├── css/style.css
+├── js/
+│   ├── main.js           # sahne, döngü, UI, model yükleyici
+│   ├── xr-manager.js     # immersive-vr oturumu + VR içi durum göstergesi
+│   ├── hand-tracking.js  # WebXR el eklemleri + el çizimi (InstancedMesh)
+│   ├── gestures.js       # ORTAK jest motoru (DOM/THREE'siz, test edilebilir)
+│   ├── locomotion.js     # ölçek sistemi + yürüme/dönme
+│   └── desktop-hands.js  # webcam + MediaPipe Hand Landmarker
+├── assets/models/        # .glb / .gltf modelleri buraya
+├── tests/                # node:test ile jest ve hareket testleri
+├── package.json          # yalnızca "npm test" için
+└── README.md
+```
+
+Tüm yollar göreli olduğundan `https://kullanici.github.io/depo/` gibi alt dizinlerde sorunsuz çalışır.
+
+## Kontroller
+
+| Hareket | Eylem |
+|---|---|
+| Başparmak + işaret parmağı pinch (basılı tut) | İleri yürü (bakılan yatay yönde) |
+| Başparmak + serçe pinch | Sağa dön |
+| Başparmak + yüzük parmağı pinch | Sola dön |
+| Pinch yok / el kayıp | Dur |
+| Başparmak + **orta** parmak | Engelleyici: eylem yok (yanlış tetiklemeyi önler) |
+
+Masaüstü test kısayolları: **W** ileri, **E** sağa, **Q** sola; fare ile sürükleyerek etrafa bakılır.
+
+### Jest algılama (gestures.js)
+
+- Her el için başparmak ucu ile ilgili parmak ucu arasındaki mesafe, **el büyüklüğüne** bölünür:
+  `oran = |başparmakUcu − parmakUcu| / |bilek − ortaParmakMCP|`. Böylece eşikler farklı el boyutlarından bağımsızdır.
+- **Hysteresis:** oran `pressRatio` (XR 0.25) altına inince pinch başlar, `releaseRatio` (XR 0.38) üstüne çıkınca biter.
+  Başlamak için `engageFrames` (2) ardışık kare gerekir (tek karelik titreşimi eler).
+  Masaüstü eşikleri (0.30 / 0.45) webcam gürültüsü için daha geniştir.
+- **Öncelik:** aynı anda birden çok pinch varsa tek kazanan seçilir: (1) zaten aktif jest korunur
+  (`switchMargin` 0.08), (2) aksi halde en kapalı pinch, (3) aynı elde iki aday `ambiguityEps` (0.03) içindeyse belirsiz → eylem yok,
+  (4) kazanan orta parmaksa eylem yok.
+- El kaybolunca (kameradan çıkma, takip kaybı) o elin tüm durumu anında sıfırlanır → hareket durur.
+- İki el de izlenir; herhangi bir el jest yapabilir. Quest (WebXR eklem pozları) ve masaüstü (MediaPipe `worldLandmarks`)
+  **aynı** `GestureEngine.update({left, right})` fonksiyonuna girer.
+
+## 1:70 ölçek yöntemi (locomotion.js)
+
+Dört kavram birbirinden ayrılmıştır:
+
+1. **Sahne birimi:** 1 birim = 1 metre (maketin kendi metresi).
+2. **Maket ölçeği:** `1/70`. Örnek ortam gerçek metrelerle çizilir ve `1/70` ile ölçeklenerek maket olur
+   (gerçek 14 m bina → sahnede 0.2 birim). Hazır bir maket GLB'si zaten maket ölçeğindeyse ölçek 1 kalır.
+3. **Görüntüleyici (rig) ölçeği:** kamera ve eller `rig` grubunun çocuğudur; **tek** dönüşüm olarak `rig.scale = 1/70` uygulanır.
+4. **XR tracking:** WebXR'ın verdiği baş/el pozları fiziksel (gerçek) metredir ve **elle ölçeklenmez**; rig içinde olduğu gibi kalır,
+   rig ölçeği onları sahneye çevirir.
+
+Sonuç: Kullanıcının fiziksel göz yüksekliği `h` metre ise sahnedeki göz yüksekliği `h/70` olur (1.60 m → ≈ 0.02286 birim).
+Göz yüksekliği **zorlanmaz**: `local-floor` kullanıldığında doğrudan Quest'in gerçek baş yüksekliğinden gelir; çömelince/kalkınca doğal olarak değişir.
+`local-floor` yoksa `local` yedeği kullanılır ve yalnızca bu durumda rig'e `1.60/70` yükseklik ofseti eklenir.
+
+Ölçek rig'de olduğu için:
+
+- Fiziksel adım (gerçek dünyada yürüme) de 1/70 olur: 1 m fiziksel adım = 1/70 birim sahne.
+- Yürüme hızı insan ölçeğinde tanımlıdır (`walkSpeed = 1.6 m/s`) ve sahnede `1.6/70` birim/sn olur;
+  yani kullanıcı maketin içinde "gerçek insan gibi" yürür.
+- Eller aynı rig içinde olduğundan göz–el oranı bozulmaz.
+
+Farklı oranı denemek için URL'ye `?scale=100` ekleyin (varsayılan 70).
+
+### Hareket
+
+- Yürüme yönü baş kuaterniyonundan alınır, **yatay düzleme izdüşürülür** (dikey bakış etkilemez; tam dikey bakışta son yatay yön korunur).
+- Pinch bırakılınca yürüyüş **anında** durur. Hız artışı yumuşaktır (τ = 0.08 sn).
+- Dönüş rig'in dünya Y ekseni etrafındadır ve başın dünya konumunu sabit tutar (kafa etrafında döner, kullanıcı kayıp gitmez).
+- Tüm hareket `deltaTime` ile ölçeklenir (testle 30/60/144 fps eşitliği doğrulandı); `dt` en fazla 0.1 sn ile sınırlıdır.
+
+## Yerelde çalıştırma
+
+```bash
+cd webxr-quest3
+python3 -m http.server 8080      # veya: npx serve
+# Tarayıcı: http://localhost:8080
+```
+
+`localhost` güvenli bağlam sayıldığından webcam burada çalışır. `file://` ile açmayın (ES Modules ve kamera çalışmaz).
+
+## GitHub Pages'e yayınlama
+
+1. Klasörün içeriğini bir GitHub deposuna yükleyin (`index.html` depo kökünde olsun).
+2. **Settings → Pages → Build and deployment → Source: Deploy from a branch**, branch `main`, klasör `/ (root)`.
+3. Birkaç dakika sonra `https://<kullanici>.github.io/<depo>/` adresi yayında olur (HTTPS, WebXR ve kamera için gereklidir).
+4. İsterseniz kök dizine boş bir `.nojekyll` dosyası ekleyin (zorunlu değil).
+
+## Quest 3 test talimatı
+
+1. Quest 3'te **Ayarlar → Hareket takibi → El ve vücut takibi**'ni açın; kontrolcüleri bırakın (el takibi için kontrolcüler kullanılmamalı).
+2. Quest Browser'da yukarıdaki GitHub Pages adresini açın. **Enter VR** düğmesi aktifleşmelidir.
+3. **Enter VR**'a basın. Ellerinizi görün: eklem küreleri çizilmeli, alt görüş alanında durum göstergesi (◀ ▲ ▶ ve L/R noktaları) görünmeli.
+4. Test listesi:
+   - [ ] Başparmak+işaret tutulunca ileri yürünüyor; bırakınca anında duruyor.
+   - [ ] Başparmak+serçe sağa, başparmak+yüzük sola dönüyor.
+   - [ ] Başı çevirip yürününce yön, bakılan yatay yönde; yukarı/aşağı bakmak hızı değiştirmiyor.
+   - [ ] Eller görüş dışına çıkınca hareket duruyor ("Ellerinizi gösterin" uyarısı çıkıyor).
+   - [ ] Çömelip kalkınca göz yüksekliği doğal değişiyor.
+   - [ ] Sahnedeki 1.70 m'lik turuncu figür ve 2 m'lik direk, gerçek bir insanı gözünüzün hizasında olacak şekilde gösteriyor.
+   - [ ] Tarayıcıyı/oturumu kapatınca (sistem menüsü) masaüstü arayüzü hatasız dönüyor.
+5. Jest hassasiyetini hissettiğiniz gibi ayarlayın: `js/gestures.js` → `XR_CONFIG.pressRatio / releaseRatio`.
+   Sürekli yanlış tetikleme olursa `pressRatio`'yu düşürün; zor tetikleniyorsa artırın.
+6. Hata ayıklama için Quest Browser'ı bilgisayardan `chrome://inspect` ile uzaktan inceleyebilirsiniz.
+
+## Masaüstü test talimatı
+
+1. Sayfayı açın, **Start Camera**'ya basıp açık izin penceresini onaylayın (görüntü yalnızca tarayıcıda işlenir, kaydedilmez).
+2. Sol altta video üzerinde el iskeleti çizilir; aktif pinch yeşil işaretlenir. Debug panelinde aktif el, jest ve oranlar görünür.
+3. Pinch yapın; sahnede ileri/sağ/sol hareket görürsünüz. **Stop Camera** akışı ve modeli kapatır.
+4. Kamera izni reddedilirse arayüzde anlaşılır bir hata görünür; klavye (W/E/Q) çalışmaya devam eder.
+
+> Not: Webcam'de MediaPipe `worldLandmarks` (metre) kullanılır, el boyutu normalizasyonu bu yüzden aynı mantıkla çalışır.
+> Sağ/sol el etiketi webcam'in aynasız akışı nedeniyle değiştirilir (`desktop-hands.js`); tek el kullanımında fark etmez.
+
+## Maket modeli (.glb/.gltf) yükleme
+
+`.glb` dosyasını `assets/models/` içine koyun ve:
+
+```text
+https://.../index.html?model=assets/models/bina.glb&authored=full&replace=1
+```
+
+- `authored=full`: dosya gerçek ölçekli (1 birim = 1 m bina) → otomatik 1/70 uygulanır.
+- `authored=maquette` (varsayılan): dosya zaten maket ölçeğinde (1 birim = 1 maket metresi) → ölçek 1.
+- `replace=1`: örnek ortamı kaldırır.
+
+Konsoldan: `webxrApp.loadModel('assets/models/bina.glb', { authored: 'full', position: [0,0,0] })`.
+Modelin başlangıç noktası `locomotion.setStart({x, z, yawDeg})` ile (gerçek metre) ayarlanabilir.
+
+## Otomatik testler
+
+```bash
+npm test        # Node 18+; bağımlılık yok (node:test)
+```
+
+Kapsam: normalize pinch oranı, hysteresis, titreşim filtresi, öncelik/belirsizlik, orta parmak engeli, el kaybı,
+iki el, MediaPipe/WebXR adaptörleri, 1:70 ölçek, kare hızı bağımsızlığı, yatay yürüme (dikey bakışta sabit), kafa etrafında dönüş,
+anında durma, başlangıç/sınır.
+
+## Bilinen sınırlar
+
+- Test edilmemiş: Quest 3 cihazı, gerçek webcam. Eşikler cihazda ayar gerektirebilir.
+- Çarpışma yok; yalnızca başlangıçtan 60 gerçek metre yarıçaplı bir hareket sınırı var.
+- MediaPipe modeli (Google depolama) ve kütüphane (jsDelivr) çalışma anında indirilir; webcam modu internet gerektirir.
+- Quest Browser'da `enabledFeatures` desteklenmezse hand-tracking durumu "bilinmiyor" kabul edilir ve el geldiğinde çalışır.
