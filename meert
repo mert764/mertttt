@@ -5,7 +5,80 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>WebXR Hand Locomotion · 1:70</title>
   <link rel="stylesheet" href="css/style.css">
-  <!-- Sabit sürümlü CDN. Göreli yollar GitHub Pages alt dizinlerinde de çalışır. -->:root {
+  <!-- Sabit sürümlü CDN. Göreli yollar GitHub Pages alt dizinlerinde de çalı<!doctype html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>WebXR Hand Locomotion · 1:70</title>
+  <link rel="stylesheet" href="css/style.css">
+  <!-- Sabit sürümlü CDN. Göreli yollar GitHub Pages alt dizinlerinde de çalışır. -->
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+    }
+  }
+  </script>
+</head>
+<body>
+  <div id="app"></div>
+
+  <header id="ui">
+    <h1>WebXR El Takibi · 1:70 Maket</h1>
+    <div class="buttons">
+      <button id="btn-vr" class="primary" disabled>Enter VR</button>
+      <button id="btn-cam-start">Start Camera</button>
+      <button id="btn-cam-stop" disabled>Stop Camera</button>
+      <button id="btn-reset">Reset Position</button>
+    </div>
+    <p id="message" role="status"></p>
+    <p class="hint">
+      Pinch: <b>baş+işaret</b> = ileri · <b>baş+serçe</b> = sağa dön · <b>baş+yüzük</b> = sola dön.
+      Klavye testi: W / E / Q. Fare ile sürükleyerek etrafa bakabilirsiniz.
+    </p>
+  </header>
+
+  <aside id="debug" aria-label="Debug paneli">
+    <h2>Debug</h2>
+    <table>
+      <tr><th>XR session</th><td id="d-xr">–</td></tr>
+      <tr><th>Hand tracking</th><td id="d-hand">–</td></tr>
+      <tr><th>Aktif el</th><td id="d-active-hand">–</td></tr>
+      <tr><th>Aktif pinch</th><td id="d-pinch">–</td></tr>
+      <tr><th>İleri hız</th><td id="d-walk">0</td></tr>
+      <tr><th>Dönüş hızı</th><td id="d-turn">0</td></tr>
+      <tr><th>Ölçek</th><td id="d-scale">–</td></tr>
+      <tr><th>Göz yüksekliği</th><td id="d-eye">–</td></tr>
+      <tr><th>Pinch oranları</th><td id="d-ratios">–</td></tr>
+      <tr><th>FPS</th><td id="d-fps">–</td></tr>
+    </table>
+  </aside>
+
+  <div id="cam-preview" hidden>
+    <div class="mirror">
+      <video id="cam-video" playsinline muted></video>
+      <canvas id="cam-overlay"></canvas>
+    </div>
+  </div>
+
+  <dialog id="consent">
+    <form method="dialog">
+      <h2>Kamera izni</h2>
+      <p>Masaüstü el takibi için webcam görüntüsü kullanılacak. Görüntü yalnızca tarayıcınızda işlenir,
+         hiçbir yere gönderilmez veya kaydedilmez. Devam etmek istiyor musunuz?</p>
+      <menu>
+        <button value="cancel">İptal</button>
+        <button value="allow" class="primary">İzin ver</button>
+      </menu>
+    </form>
+  </dialog>
+
+  <script type="module" src="js/main.js"></script>
+</body>
+</html>
+şır. -->:root {
   --bg: rgba(14, 18, 28, 0.78);
   --fg: #e8edf5;
   --muted: #9aa7bd;
